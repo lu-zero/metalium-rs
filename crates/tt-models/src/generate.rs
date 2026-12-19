@@ -1658,32 +1658,46 @@ fn run_fixed<B: Backend, M: FixedShapeDecoder<B>>(
 /// model's [`FixedShapeDecoder::catch_up_past`] after one attending to no more (or after the
 /// start, or after the state was set from elsewhere: [`Self::forget`]).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct CatchUp {
-    past: Option<usize>,
-    current: bool,
+pub(crate) enum CatchUp {
+    /// The model never catches up ([`FixedShapeDecoder::catch_up_past`] is none).
+    Disabled,
+    /// The last pass attended to at most `past` positions (or there was none yet, or the state
+    /// was set from elsewhere: [`Self::forget`]).
+    Short { past: usize },
+    /// The last pass attended past `past` positions.
+    Long { past: usize },
 }
 
 impl CatchUp {
     pub(crate) fn new(past: Option<usize>) -> Self {
-        Self {
-            past,
-            current: false,
+        match past {
+            None => Self::Disabled,
+            Some(past) => Self::Short { past },
         }
     }
 
     /// Before a pass attending to `len` positions: whether to catch up first. Each call is taken
     /// to be followed by that pass.
     pub(crate) fn before(&mut self, len: usize) -> bool {
-        let Some(past) = self.past else { return false };
-        let longer = len > past;
-        let run = longer && !self.current;
-        self.current = longer;
-        run
+        let (past, was_long) = match *self {
+            Self::Disabled => return false,
+            Self::Short { past } => (past, false),
+            Self::Long { past } => (past, true),
+        };
+        if len > past {
+            *self = Self::Long { past };
+            !was_long
+        } else {
+            *self = Self::Short { past };
+            false
+        }
     }
 
     /// The state changed other than by passes: the next longer pass catches up.
     pub(crate) fn forget(&mut self) {
-        self.current = false;
+        if let Self::Long { past } = *self {
+            *self = Self::Short { past };
+        }
     }
 }
 
@@ -3846,5 +3860,42 @@ mod tests {
             .checked(),
             Err(GenerateError::Refused(_))
         ));
+    }
+
+    /// A run of long passes catches up once, on its first pass; a pass attending to no more
+    /// starts another, and `past` itself is short.
+    #[test]
+    fn catch_up_runs_once_per_long_run() {
+        let mut c = CatchUp::new(Some(4));
+        let got: Vec<bool> = [1, 8, 8, 4, 1, 8]
+            .iter()
+            .map(|&len| c.before(len))
+            .collect();
+        assert_eq!(got, [false, true, false, false, false, true]);
+    }
+
+    /// `forget` forces short: the next long pass catches up again, short passes do not.
+    #[test]
+    fn catch_up_forgets_to_short() {
+        let mut c = CatchUp::new(Some(4));
+        assert!(c.before(8));
+        assert!(!c.before(8));
+        c.forget();
+        assert!(c.before(8));
+        assert!(!c.before(1));
+        c.forget();
+        assert!(!c.before(1));
+        assert!(c.before(8));
+    }
+
+    /// A model that does not catch up never fires, whatever the lengths.
+    #[test]
+    fn catch_up_disabled_never_fires() {
+        let mut c = CatchUp::new(None);
+        for len in [0, 1, 4, 8, 100] {
+            assert!(!c.before(len));
+            c.forget();
+            assert!(!c.before(len));
+        }
     }
 }
