@@ -2986,23 +2986,22 @@ fn dense_layer<B: burn_tt::storage::StorageBackend>(
 // ---------------------------------------------------------------------------------------------
 // Eager decoding: a state that grows.
 
-/// A visit's keys and values, grown by concatenation.
+/// A visit's keys and values, grown by concatenation: both or neither.
 #[derive(Clone)]
 struct Grown<B: Backend> {
-    k: Option<Tensor<B, 4>>,
-    v: Option<Tensor<B, 4>>,
+    kv: Option<(Tensor<B, 4>, Tensor<B, 4>)>,
 }
 
 impl<B: Backend> KvSlot<B> for Grown<B> {
     fn store(&mut self, k: Tensor<B, 4>, v: Tensor<B, 4>) -> (Tensor<B, 4>, Tensor<B, 4>) {
-        let grow = |old: &Option<Tensor<B, 4>>, new: Tensor<B, 4>| match old {
-            None => new,
-            Some(old) => Tensor::cat(vec![old.clone(), new], 2),
+        let (k, v) = match &self.kv {
+            None => (k, v),
+            Some((old_k, old_v)) => (
+                Tensor::cat(vec![old_k.clone(), k], 2),
+                Tensor::cat(vec![old_v.clone(), v], 2),
+            ),
         };
-        let k = grow(&self.k, k);
-        let v = grow(&self.v, v);
-        self.k = Some(k.clone());
-        self.v = Some(v.clone());
+        self.kv = Some((k.clone(), v.clone()));
         (k, v)
     }
 }
@@ -3031,7 +3030,7 @@ impl<B: Backend> Inkling<B> {
     pub fn state(&self, device: &B::Device) -> State<B> {
         let n = self.config.slots();
         State {
-            kv: (0..n).map(|_| Grown { k: None, v: None }).collect(),
+            kv: (0..n).map(|_| Grown { kv: None }).collect(),
             convs: (0..n).map(|_| Convs::zeros(&self.config, device)).collect(),
             len: 0,
         }
