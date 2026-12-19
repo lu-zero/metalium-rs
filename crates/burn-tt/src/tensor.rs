@@ -109,9 +109,14 @@ pub(crate) struct Buffer {
 /// (`READ_TRANSPOSED`, about 10 us a tile on silicon), so a weight used as `x @ W^T`
 /// every step -- a tied output head -- is transposed once instead of every step.
 #[derive(Debug, Default)]
-pub(crate) struct PlainTranspose {
-    uses: u32,
-    copy: Option<DramRef>,
+pub(crate) enum PlainTranspose {
+    /// Never read transposed as a matmul's `B`.
+    #[default]
+    Unread,
+    /// Read once, transposed as it lies: a copy now would read it twice.
+    ReadOnce,
+    /// Read twice or more: the kept plain transpose.
+    Kept(DramRef),
 }
 
 impl Buffer {
@@ -172,21 +177,22 @@ impl DramRef {
         }
         let mut plain = b.plain.lock().unwrap_or_else(|p| p.into_inner());
         if server::is_written_in_place(b.id) || crate::trace::capturing_training(b.device) {
-            *plain = PlainTranspose::default();
+            *plain = PlainTranspose::Unread;
             return self.clone();
         }
-        if let Some(copy) = &plain.copy {
-            return copy.clone();
+        match *plain {
+            PlainTranspose::Kept(ref copy) => copy.clone(),
+            PlainTranspose::Unread => {
+                *plain = PlainTranspose::ReadOnce;
+                self.clone()
+            }
+            PlainTranspose::ReadOnce => {
+                let copy = transpose();
+                *plain = PlainTranspose::Kept(copy.clone());
+                KEPT_TRANSPOSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                copy
+            }
         }
-        plain.uses += 1;
-        if plain.uses < 2 {
-            // Read once, transposed as it lies: a copy first would read it twice.
-            return self.clone();
-        }
-        let copy = transpose();
-        plain.copy = Some(copy.clone());
-        KEPT_TRANSPOSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        copy
     }
 }
 
@@ -1088,7 +1094,25 @@ pub(crate) fn stored_dims(shape: &[usize]) -> Option<[usize; 2]> {
 
 #[cfg(test)]
 mod tests {
-    use super::stored_dims;
+    use super::{stored_dims, Buffer, DramRef, PlainTranspose};
+    use std::sync::Arc;
+
+    /// A transposed handle over a `[8, 8]` F32 buffer `id` on a test-only device `device`.
+    fn transposed(id: u64, device: u16) -> DramRef {
+        let buffer = Arc::new(Buffer {
+            id,
+            device: crate::TtDevice::new(device),
+            rows: 8,
+            cols: 8,
+            parent: None,
+            storage: crate::storage::StorageFormat::F32,
+            plain: Default::default(),
+        });
+        let d = DramRef::of(buffer.clone(), true, 0);
+        // Never dropped: dropping would free the buffer on a device no one attached.
+        std::mem::forget(buffer);
+        d
+    }
 
     #[test]
     fn a_tensor_is_stored_as_its_leading_dimensions_by_its_last() {
@@ -1097,5 +1121,61 @@ mod tests {
         assert_eq!(stored_dims(&[64, 10]), Some([64, 10]));
         assert_eq!(stored_dims(&[2, 3, 4]), Some([6, 4]));
         assert_eq!(stored_dims(&[2, 0, 4]), Some([0, 4]));
+    }
+
+    #[test]
+    fn a_plain_transpose_is_made_on_the_second_read_and_kept() {
+        let b = transposed(u64::MAX, u16::MAX);
+        let copy = transposed(u64::MAX - 1, u16::MAX - 1);
+        let made = std::cell::Cell::new(0);
+        let transpose = || {
+            made.set(made.get() + 1);
+            copy.clone()
+        };
+        // Read once, transposed as it lies: a copy first would read it twice.
+        let first = b.plain_for_matmul(transpose);
+        assert_eq!(first.buffer.id, b.buffer.id);
+        assert!(first.transposed);
+        assert_eq!(made.get(), 0);
+        // The second read makes the copy and keeps it.
+        let second = b.plain_for_matmul(transpose);
+        assert_eq!(second.buffer.id, copy.buffer.id);
+        assert_eq!(made.get(), 1);
+        // Later reads return the kept copy, without another transpose.
+        let third = b.plain_for_matmul(transpose);
+        assert_eq!(third.buffer.id, copy.buffer.id);
+        assert_eq!(made.get(), 1);
+        assert!(matches!(
+            *b.buffer.plain.lock().unwrap(),
+            PlainTranspose::Kept(_)
+        ));
+    }
+
+    #[test]
+    fn a_training_capture_forgets_a_kept_plain_transpose() {
+        let b = transposed(u64::MAX - 2, u16::MAX - 2);
+        let copy = transposed(u64::MAX - 3, u16::MAX - 3);
+        let made = std::cell::Cell::new(0);
+        let transpose = || {
+            made.set(made.get() + 1);
+            copy.clone()
+        };
+        let _ = b.plain_for_matmul(transpose);
+        assert_eq!(b.plain_for_matmul(transpose).buffer.id, copy.buffer.id);
+        assert_eq!(made.get(), 1);
+        {
+            let capture = crate::trace::Capturing::new(crate::TtDevice::new(u16::MAX - 2), true);
+            // A training capture's replays write its parameters: nothing is kept.
+            let during = b.plain_for_matmul(transpose);
+            assert_eq!(during.buffer.id, b.buffer.id);
+            assert!(during.transposed);
+            assert_eq!(made.get(), 1);
+            drop(capture);
+        }
+        // Restarted: read once as it lies, then the copy again.
+        assert_eq!(b.plain_for_matmul(transpose).buffer.id, b.buffer.id);
+        assert_eq!(made.get(), 1);
+        assert_eq!(b.plain_for_matmul(transpose).buffer.id, copy.buffer.id);
+        assert_eq!(made.get(), 2);
     }
 }
