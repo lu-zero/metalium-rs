@@ -3232,6 +3232,17 @@ enum Pending {
     },
 }
 
+/// What a drain has to attribute: the eager op or replay the profile is waiting on, and the units
+/// whose stamps outran their buffer since the last drain. [`Profiler::drained`] takes it whole, so
+/// an overflow is only ever read together with the pending item it belongs to.
+#[derive(Debug, Default)]
+struct Mailbox {
+    /// The eager op or replay the next drain attributes.
+    pending: Option<Pending>,
+    /// The units whose stamps since the last attribution outran their buffer.
+    overflow: Vec<u16>,
+}
+
 /// Events a unit's stamp buffer holds (`tt_isa::mailbox::TRACE_BUFFER_BYTES`), less room for the
 /// catch-up list before a replay and the replay's own list.
 const WINDOW_EVENTS: u32 = (tt_isa::mailbox::TRACE_BUFFER_BYTES / 16) as u32 - 96;
@@ -3393,12 +3404,11 @@ pub struct Profiler {
     eager: Vec<EagerSample>,
     /// Eager ops whose stamps outran a unit's buffer, by label: not attributed.
     eager_overflowed: BTreeMap<&'static str, u32>,
-    /// The units whose stamps since the last attribution outran their buffer.
-    overflow: Vec<u16>,
+    /// The pending attribution and the units whose stamps outran their buffer for it.
+    mailbox: Mailbox,
     /// B's rows since the last attribution, by unit ([`waits`]).
     rows: Vec<waits::UnitRows>,
     traces: BTreeMap<u64, TraceSamples>,
-    pending: Option<Pending>,
     /// The trace whose replay was last attributed, for the host's side of its record.
     last_replay: Option<u64>,
     counter_at_start: u64,
@@ -3417,10 +3427,9 @@ impl Profiler {
             options,
             eager: Vec::new(),
             eager_overflowed: BTreeMap::new(),
-            overflow: Vec::new(),
+            mailbox: Mailbox::default(),
             rows: Vec::new(),
             traces: BTreeMap::new(),
-            pending: None,
             last_replay: None,
             counter_at_start,
             host_at_start: std::time::Instant::now(),
@@ -3475,7 +3484,7 @@ impl Profiler {
             .expect("known before its replay");
         let n = t.ops.len();
         if !windowed || !t.segmented || n == 0 {
-            self.pending = Some(Pending::Replay {
+            self.mailbox.pending = Some(Pending::Replay {
                 trace,
                 lo: 0,
                 hi: 0,
@@ -3498,7 +3507,7 @@ impl Profiler {
         }
         let end = w.end;
         t.cursor = if end >= n { t.from } else { end };
-        self.pending = Some(Pending::Replay {
+        self.mailbox.pending = Some(Pending::Replay {
             trace,
             lo: lo as u32,
             hi: end as u32,
@@ -3518,13 +3527,13 @@ impl Profiler {
     }
 
     pub(crate) fn expect_eager(&mut self, label: &'static str, what: &'static str) {
-        self.pending = Some(Pending::Eager { label, what });
+        self.mailbox.pending = Some(Pending::Eager { label, what });
     }
 
     /// A unit's stamps since the last attribution outran its buffer: what was pending is counted as
     /// overflowed, not attributed.
     pub(crate) fn overflowed(&mut self, unit: usize) {
-        self.overflow.push(unit as u16);
+        self.mailbox.overflow.push(unit as u16);
     }
 
     /// The host's side of the replay just attributed ([`ReplayRecord`]): its time from queueing to
@@ -3570,19 +3579,23 @@ impl Profiler {
     }
 
     pub(crate) fn expecting_replay(&self) -> bool {
-        matches!(self.pending, Some(Pending::Replay { .. }))
+        matches!(self.mailbox.pending, Some(Pending::Replay { .. }))
     }
 
     /// The stamps the units recorded since the last drain (one stream a unit, unit 0 first),
     /// attributed to what was pending.
     pub(crate) fn drained(&mut self, units: &[Vec<TraceEvent>]) {
         let detail = self.options.detail;
-        let mut overflow = std::mem::take(&mut self.overflow);
+        // The mailbox is consumed whole: what is pending, and the units that overflowed for it.
+        let Mailbox {
+            pending,
+            mut overflow,
+        } = std::mem::take(&mut self.mailbox);
         // An eager op's rows are dropped with it: its barriers are not a trace's.
         let rows = std::mem::take(&mut self.rows);
         // Every replay is recorded whole, overflowed or not: an overflowed unit's stream is empty,
         // so the others still give their walls.
-        if let Some(Pending::Replay { trace, lo, hi, .. }) = self.pending {
+        if let Some(Pending::Replay { trace, lo, hi, .. }) = pending {
             if let Some(t) = self.traces.get_mut(&trace) {
                 overflow.sort_unstable();
                 overflow.dedup();
@@ -3622,10 +3635,10 @@ impl Profiler {
         // units overflowed still gives them, and only them.
         let spans_only = !overflow.is_empty()
             && !overflow.contains(&0)
-            && matches!(self.pending, Some(Pending::Replay { trace, .. })
+            && matches!(pending, Some(Pending::Replay { trace, .. })
                 if self.traces.get(&trace).is_some_and(|t| t.segmented));
         if !overflow.is_empty() && !spans_only {
-            match self.pending.take() {
+            match pending {
                 Some(Pending::Eager { label, .. }) => {
                     *self.eager_overflowed.entry(label).or_default() += 1;
                 }
@@ -3639,7 +3652,7 @@ impl Profiler {
             }
             return;
         }
-        match self.pending.take() {
+        match pending {
             Some(Pending::Eager { label, what }) => {
                 let longest = units
                     .iter()
@@ -8224,7 +8237,7 @@ mod tests {
                 *s = true;
             }
             replays += 1;
-            p.pending = None;
+            p.mailbox.pending = None;
             if hi == n {
                 break;
             }
@@ -8634,7 +8647,7 @@ mod tests {
         let words: Vec<u32> = (0..3)
             .map(|_| {
                 let word = p.next_window(7);
-                p.pending = None;
+                p.mailbox.pending = None;
                 word
             })
             .collect();
@@ -8655,7 +8668,7 @@ mod tests {
             v
         };
         p.next_window(7);
-        p.pending = None;
+        p.mailbox.pending = None;
         p.next_window(7);
         p.drained(&[bare(), bare()]);
         let t = &p.traces[&7];
@@ -8727,7 +8740,7 @@ mod tests {
         let mut p = three_ops();
         p.traces.get_mut(&7).unwrap().stamps = vec![w - 20, w - 20, 9];
         p.next_window(7);
-        p.pending = None;
+        p.mailbox.pending = None;
         assert_eq!(trace_window(p.next_window(7)), (0, 3, LEAD));
         p.drained(&[bare(), bare()]);
         let t = &p.traces[&7];
@@ -8780,7 +8793,7 @@ mod tests {
             let firsts: Vec<u32> = (0..4)
                 .map(|_| {
                     let w = p.next_window(7);
-                    p.pending = None;
+                    p.mailbox.pending = None;
                     tt_isa::dm::trace_window(w).1
                 })
                 .collect();
@@ -8816,7 +8829,7 @@ mod tests {
         let seen: Vec<u32> = (0..3)
             .map(|_| {
                 let w = p.next_window(7);
-                p.pending = None;
+                p.mailbox.pending = None;
                 tt_isa::dm::trace_window(w).1
             })
             .collect();
