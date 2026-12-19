@@ -7548,10 +7548,17 @@ impl<T: Transport> Session<T> {
             // Part of an op captured is no op a replay could run.
             if let Err(e) = &result {
                 if c.failed.is_none() {
-                    c.scattered = matches!(e, TensorError::Trace(TraceError::ProgramsScattered(_)));
-                    c.crowded = matches!(e, TensorError::Trace(TraceError::ProgramsCrowded(_)));
+                    let why = format!("{what}: {e}");
+                    c.failed = Some(match e {
+                        TensorError::Trace(TraceError::ProgramsScattered(_)) => {
+                            trace::CaptureFailure::Scattered(why)
+                        }
+                        TensorError::Trace(TraceError::ProgramsCrowded(_)) => {
+                            trace::CaptureFailure::Crowded(why)
+                        }
+                        _ => trace::CaptureFailure::Other(why),
+                    });
                 }
-                c.failed.get_or_insert_with(|| format!("{what}: {e}"));
             }
             let planned = crate::l1::take_planned();
             let (cost, mut programs) = op_programs_take();
@@ -8905,8 +8912,6 @@ impl<T: Transport> Session<T> {
             ops: Vec::new(),
             failed: None,
             measured: Default::default(),
-            scattered: false,
-            crowded: false,
             weight_anchor: None,
             weight_units: 0,
             unit_anchors: Vec::new(),
@@ -9669,8 +9674,6 @@ impl<T: Transport> Session<T> {
             freed,
             mut ops,
             failed,
-            scattered,
-            crowded,
             region_base,
             pool,
             within,
@@ -9696,27 +9699,31 @@ impl<T: Transport> Session<T> {
             give_back(self, freed);
             return Err(TraceError::Stale.into());
         }
-        if let Some(why) = failed {
+        if let Some(failed) = failed {
             give_back(self, freed);
-            if scattered {
-                return Err(TraceError::ProgramsScattered(format!(
-                    "an op failed during the trace capture ({why}): nothing was kept; taken again \
-                     once other traces' programs are evicted (`Session::clear_unprotected_programs`), \
-                     its programs pack"
-                ))
-                .into());
+            match failed {
+                trace::CaptureFailure::Scattered(why) => {
+                    return Err(TraceError::ProgramsScattered(format!(
+                        "an op failed during the trace capture ({why}): nothing was kept; taken again \
+                         once other traces' programs are evicted (`Session::clear_unprotected_programs`), \
+                         its programs pack"
+                    ))
+                    .into())
+                }
+                trace::CaptureFailure::Crowded(why) => {
+                    return Err(TraceError::ProgramsCrowded(format!(
+                        "an op failed during the trace capture ({why}): nothing was kept; taken again \
+                         with its small ops dealt from other units (`Session::set_spread_capture`), \
+                         its programs may fit"
+                    ))
+                    .into())
+                }
+                trace::CaptureFailure::Other(why) => {
+                    return Err(TensorError::Shape(format!(
+                        "an op failed during the trace capture ({why}): nothing was kept"
+                    )))
+                }
             }
-            if crowded {
-                return Err(TraceError::ProgramsCrowded(format!(
-                    "an op failed during the trace capture ({why}): nothing was kept; taken again \
-                     with its small ops dealt from other units (`Session::set_spread_capture`), \
-                     its programs may fit"
-                ))
-                .into());
-            }
-            return Err(TensorError::Shape(format!(
-                "an op failed during the trace capture ({why}): nothing was kept"
-            )));
         }
         // With a persistent region, every op planned below it: what a replay leaves there
         // survives the op.
@@ -18494,12 +18501,12 @@ impl<T: Transport> Session<T> {
                 }
                 if let Some(c) = self.capture.as_mut() {
                     c.failed.get_or_insert_with(|| {
-                        format!(
+                        trace::CaptureFailure::Other(format!(
                             "a [{}, {}] operand whose packed twin was made once as a constant's \
                              is written in place in the capture (the old path packs it at \
                              each product)",
                             src.rows, src.cols
-                        )
+                        ))
                     });
                 } else if self.traces.values().any(|tr| tr.holds(&twin.placement)) {
                     self.stale_twins.push((src, twin));
@@ -19461,7 +19468,9 @@ impl<T: Transport> Session<T> {
         });
         if let (Some(why), Some(c)) = (lost, self.capture.as_mut()) {
             c.failed.get_or_insert_with(|| {
-                format!("measuring {measured}: {why}; capture again, or pin the block choices")
+                trace::CaptureFailure::Other(format!(
+                    "measuring {measured}: {why}; capture again, or pin the block choices"
+                ))
             });
         }
         out.and_then(|r| r)

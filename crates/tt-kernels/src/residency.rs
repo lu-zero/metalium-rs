@@ -5765,8 +5765,6 @@ mod tests {
             ops,
             failed: None,
             measured: Default::default(),
-            scattered: false,
-            crowded: false,
             weight_anchor: None,
             weight_units: 0,
             unit_anchors: Vec::new(),
