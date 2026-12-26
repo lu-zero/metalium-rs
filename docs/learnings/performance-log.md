@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [The wait before a base address, and the instruction prefetchers: both killed](#the-wait-before-a-base-address-and-the-instruction-prefetchers-both-killed-2026-12-26-card-0) | 2026-12-26 | under 1% in a Glimmer and a Qwen4 chunk of four layers; the waits are not needed for the right bits |
 | [Four hazards from the instruction set's documentation](#four-hazards-from-the-instruction-sets-documentation-2026-12-25-card-0) | 2026-12-25 | no speed lost in a Glimmer chunk and step or a Qwen4 step of four layers; scopes left on the flag stack make a remainder wrong |
 | [Qwen4-35B-A3B: a server's start from saved traces](#qwen4-35b-a3b-a-servers-start-from-saved-traces-2026-12-26-cards-0-and-1) | 2026-12-26 | `TT_TRACE_SNAPSHOTS=1`, 131,072 positions: ready in 90 s, not 241; the traces in 7.7 s, not 147.6; the same replies |
 | [A sequence's running state kept by one copy op](#a-sequences-running-state-kept-by-one-copy-op-2026-12-25-cards-0-and-1) | 2026-12-25 | 30 tensors copied in 0.7 ms, not 9.9; Qwen4's 8,192-token prefill with the guessing layer 3,270.7 -> 3,215.6 ms |
@@ -351,6 +352,53 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## The wait before a base address, and the instruction prefetchers: both killed (2026-12-26, card 0)
+
+Performance contract, four layers, medians, one run an arm, ms. "Glimmer" is its half model at 8,192 positions with chunks
+of 960 rows. Kill line 1%.
+
+**1. No wait for a unit to finish before its next base address.** With each GPR settled, the waits before the `WRCFG` of a
+product's, a weight stream's and a bounded attention's next base were left out (those before a reload stayed).
+
+| | as is | no unpacker wait | no packer wait | neither |
+|---|--:|--:|--:|--:|
+| Glimmer, chunk | 26.811, 26.822 | 26.911 | 26.791 | 26.876 |
+| Glimmer, step | 6.565, 6.606 | 6.547 | 6.614 | 6.585 |
+| Qwen4, prefill of 1,024 tokens | 77.434, 74.618 | | | 75.317 |
+| Qwen4, step | 7.450, 7.542 | | | 7.443 |
+
+- Qwen4's prefill is noisy: 6 of them in the first run and the last, 20 in the second.
+- Runs: Glimmer `1798269098`, `1798269160`, `1798269113`, `1798269129`, `1798269144`; Qwen4 `1798269174`, `1798272102`,
+  `1798269359`.
+- **The bits are right without the waits.** `step246`, `step397` and `step445` pass with neither (20 of 20,
+  `1798268077`), and every product of `silicon_probe_pair_cost` was exact where checked (every 7th row by every 11th
+  column). The 2026-10-26 table below calls the arm without them "wrong results": that arm was never checked.
+- **A product alone** (1,024 rows, `B` in five formats, LoFi and HiFi2, the block fixed at `[8,4,9]`, `[4,16,4]` and
+  `[2,16,8]`; twelve runs from `1798268175`): without the unpackers' wait FP32, BF16 and BFP8 `B` move by +0.8% to
+  -1.2%. BFP4 and BFP2 gain most at `[8,4,9]` with `K` of 8,192: BFP4 LoFi 1,042 -> 924 us, BFP2 LoFi 1,143 -> 886 and
+  HiFi2 1,169 -> 1,067. The two models here hold BFP8. Without the packer's wait no format moved in the same direction
+  at every block.
+
+**2. The instruction prefetchers.** `InstructionCache.md` documents their fields; a session leaves them all at 0
+(`1798271933`). They were enabled in the thread reset, each core limited to the L1 its code lies in.
+
+| | off | all, 4 lines | all, 2 | all, 7 | B | NC | T0 | T1 | T2 |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| Glimmer, chunk | 26.948, 26.882 | 27.001 | 26.933 | 27.059 | 26.976 | 26.903 | 26.876 | 26.829 | 26.807 |
+| Glimmer, step | 6.575, 6.590 | 6.630 | 6.579 | 6.651 | 6.611 | 6.554 | 6.580 | 6.585 | 6.525 |
+| Qwen4, prefill of 1,024 tokens | 74.618 | 75.925 | | | 75.407 | | | | |
+| Qwen4, step | 7.542 | 7.553 | | | 7.531 | | | | |
+
+- One core alone is at 4 lines. Runs: Glimmer `1798271954` to `1798272090`; Qwen4 `1798272102`, `1798272301`,
+  `1798272506`.
+- **A plain read entry** at 448 tiles: 167.9 cycles a tile off, 167.3 with B's on, 167.9 with all (`1798271949`,
+  `1798271951`, `1798271953`).
+- **The cache curve** (`1798271932`, the same on all five cores): code that fits in 4 KiB runs at the same speed. At 6 KiB
+  a straight line goes from 5.05 cycles a cache line to 4.43-4.68 at 1 to 7 lines ahead and stays at 5.05 at 15; a jump
+  every 32 bytes goes from 10.6 cycles to 8.0-9.9.
+- With all on, `step172`, `step231` (code replaced in the program cache) and the reduced MNIST training pass
+  (`1798271938`, `1798271948`).
 
 ## Four hazards from the instruction set's documentation (2026-12-25, card 0)
 

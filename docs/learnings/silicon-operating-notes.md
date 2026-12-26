@@ -479,9 +479,10 @@ change.
 ### RISCV B's code placement
 
 - **Every baby core's instruction cache is 4 KiB: 128 sets, two 16-byte lines each**, LRU-like. A miss is about 6.9
-  cycles a line, with a sequential prefetcher (geometry measured on B and NC, capacity on all five: `probe_icache`).
-  `InstructionCache.md` lists smaller caches for some cores and the prefetchers as off at reset: on our cards the
-  measurement stands.
+  cycles a line (geometry measured on B and NC, capacity on all five: `probe_icache`). `InstructionCache.md` lists
+  smaller caches: on our cards the measurement stands, with the prefetchers off too (`1798271932`).
+  **The prefetchers are off** in every session: a thread reset zeroes their fields (`Config` words 203 to 208, read back
+  as 0, `1798271933`). Turning them on works and gains nothing ([failed-approaches.md](failed-approaches.md)).
   Addresses share a set when `a / 16 % 128` is equal, and a third hot line in a set makes all three miss.
 - So a change's cost is where it lands, not only its size. The per-entry path is placed first (`.text.hot`,
   `sections.x`). Keep `run_entries_based` one function (splitting it cost 3.5% of a decode step), keep cold paths
