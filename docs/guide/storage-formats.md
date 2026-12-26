@@ -176,8 +176,8 @@ On the card the packer lays rows out (`DenseBuild::Packer`). ttsim refuses that 
 
 ## Formats the card has and nothing stores
 
-What the unpacker reads besides the formats above. The codes of FP8 and the integers are gated on ttsim only
-(`step473_eight_bit_formats`): run it on a card before building on them.
+What the unpacker reads besides the formats above. The codes of FP8 and the integers are gated
+by `step473_eight_bit_formats`, on ttsim and on a card.
 
 | Format | Code | What it is | Standing |
 |---|--:|---|---|
@@ -197,7 +197,7 @@ FP16 is a checkpoint's format and a dtype, not a weight storage: BF16 takes the 
 | Topic | Gates |
 |---|---|
 | BFP images, storage, Burn rules | `step92_bfp_formats`, `step94_bfp_storage`, `step95_burn_bfp`, `step96_mixed_bfp_mnist` |
-| FP8, INT8, UINT8, INT16 into `Src` | `step473_eight_bit_formats` (ttsim) |
+| FP8, INT8, UINT8, INT16 into `Src` | `step473_eight_bit_formats` |
 | BF16 weights | `step232_mixed_src_formats`, `step233_bf16_weight_products`, `step234_bf16_weight_storage` |
 | BFP weights | `step239_packed_weight_products`, `step240_bfp_weight_storage` |
 | Every pair of formats | `step241_one_matmul_builder` |
