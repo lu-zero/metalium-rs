@@ -286,6 +286,10 @@ impl Toy {
 impl FixedShapeDecoder<TtBackend> for Toy {
     type Cache = ToyCache;
 
+    fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity> {
+        None
+    }
+
     fn new_cache(&self, max_len: usize, d: &TtDevice) -> ToyCache {
         let t = Tensor::<TtBackend, 4>::zeros([1, 1, 32, 32], d).to_device(d);
         ToyCache(max_len, vec![t.mul_scalar(1.0)])
@@ -481,6 +485,10 @@ impl Running {
 impl FixedShapeDecoder<TtBackend> for Running {
     type Cache = ToyCache;
 
+    fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity> {
+        None
+    }
+
     fn new_cache(&self, max_len: usize, d: &TtDevice) -> ToyCache {
         let state = || Tensor::<TtBackend, 4>::zeros([1, 1, 1, WIDTH], d).to_device(d);
         let n = if self.s.is_some() { 1 } else { 2 };
@@ -534,6 +542,8 @@ trait Reads {
     fn on(&self, tokens: &[i32], start: usize) -> Result<Option<i32>, GenerateError>;
     fn from(&self, common: usize) -> usize;
     fn fed(&self, token: i32, position: usize) -> Vec<f32>;
+    /// Six tokens sampled after `prompt`, by choices captured on the card.
+    fn sampled(&self, prompt: &[i32]) -> Vec<i32>;
 }
 
 macro_rules! reads {
@@ -562,6 +572,27 @@ macro_rules! reads {
             }
             fn fed(&self, token: i32, position: usize) -> Vec<f32> {
                 self.decode(token, position).unwrap()
+            }
+            fn sampled(&self, prompt: &[i32]) -> Vec<i32> {
+                let sampler = Sampler::Sample {
+                    temperature: 1.5,
+                    top_k: Some(20),
+                    top_p: Some(0.95),
+                    seed: 0,
+                };
+                let mut draws = Draws::new(11);
+                let mut out = vec![self
+                    .prefill_token_with(prompt, &sampler, &mut draws)
+                    .unwrap()];
+                for at in prompt.len()..prompt.len() + 5 {
+                    let next = self.decode_token_with(out[out.len() - 1], at, &sampler, &mut draws);
+                    out.push(next.unwrap());
+                }
+                assert!(
+                    self.sampler_traces().0 > 0,
+                    "choices captured after the build"
+                );
+                out
             }
         }
     };
@@ -1243,17 +1274,21 @@ fn a_pipeline_s_slots_decode_as_each_alone() {
     });
 }
 
-/// What a process of its own decodes on a pipeline of `slots` over `Attending` made of `seed`, with
-/// snapshots in `dir` if any: the words of its logits, its sampled tokens, and how many of the two stages
-/// were put back. `moved`: a tile is taken on each card before the build.
+/// What a process of its own decodes over `Attending` made of `seed`, on a pipeline of `slots` or, of none, on
+/// one card's generator, with snapshots in `dir` if any: the words of its logits, its sampled tokens, and how
+/// many builds were put back. `moved`: a tile is taken on each card before the build.
+/// `knob`: under a knob that nothing reads.
 fn decoded_apart(
     seed: u64,
     dir: Option<&std::path::Path>,
     moved: bool,
     slots: usize,
+    knob: bool,
 ) -> (Vec<u32>, usize) {
-    let out = std::env::temp_dir().join(format!("tt-decoded-{}-{seed}", std::process::id()));
-    with_mesh_pair(Config::default(), |d| {
+    let out = format!("tt-decoded-{}-{seed}-{slots}", std::process::id());
+    let out = std::env::temp_dir().join(out);
+    // In the process apart: another test's must not see them.
+    let set_up = || {
         match dir {
             Some(dir) => {
                 std::env::set_var("TT_TRACE_SNAPSHOTS", "1");
@@ -1261,11 +1296,12 @@ fn decoded_apart(
             }
             None => std::env::remove_var("TT_TRACE_SNAPSHOTS"),
         }
-        let _more = moved.then(|| d.map(|d| on(&values(1024, 7), [32, 32], &d).mul_scalar(1.0)));
-        let m = [0, 1].map(|s| Attending(Running::of(seed, Some(s), &d[s])));
-        let g =
-            TracedPipeline::<_, TtBackend>::with_slots([&m[0], &m[1]], &kept_shapes(), d, slots);
-        let g = g.unwrap();
+        if knob {
+            std::env::set_var("TT_STEP388_KNOB", "1");
+        }
+    };
+    let tile = |d: TtDevice| moved.then(|| on(&values(1024, 7), [32, 32], &d).mul_scalar(1.0));
+    let read = |g: &dyn Reads| {
         let prompt: Vec<i32> = (0..75)
             .map(|i| (i * i * 7 + i * 3) % VOCAB as i32)
             .collect();
@@ -1278,26 +1314,29 @@ fn decoded_apart(
         assert_eq!(start, 64);
         words.push(g.on(&prompt[start..70], start).unwrap().unwrap() as u32);
         words.extend(word(&g.fed(9, 70)));
-        let sampler = Sampler::Sample {
-            temperature: 1.5,
-            top_k: Some(20),
-            top_p: Some(0.95),
-            seed: 0,
-        };
-        let mut draws = Draws::new(11);
-        let mut next = g
-            .prefill_token_with(&prompt[..40], &sampler, &mut draws)
-            .unwrap();
-        for at in 40..46 {
-            words.push(next as u32);
-            next = g.decode_token_with(next, at, &sampler, &mut draws).unwrap();
-        }
-        assert!(g.sampler_traces().0 > 0, "choices captured after the build");
+        words.extend(g.sampled(&prompt[..40]).into_iter().map(|t| t as u32));
         snapshot::wait();
         words.push(snapshot::restored() as u32);
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         std::fs::write(&out, bytes).unwrap();
-    });
+    };
+    if slots == 0 {
+        with_device(Config::default(), |d| {
+            set_up();
+            let _more = tile(d);
+            let m = Attending(Running::of(seed, None, &d));
+            read(&TracedGenerator::<_, TtBackend>::new(&m, &kept_shapes(), &d).unwrap());
+        });
+    } else {
+        with_mesh_pair(Config::default(), |d| {
+            set_up();
+            let _more = d.map(tile);
+            let m = [0, 1].map(|s| Attending(Running::of(seed, Some(s), &d[s])));
+            let shapes = kept_shapes();
+            let g = TracedPipeline::<_, TtBackend>::with_slots([&m[0], &m[1]], &shapes, d, slots);
+            read(&g.unwrap());
+        });
+    }
     let bytes = std::fs::read(&out).unwrap();
     std::fs::remove_file(&out).unwrap();
     let words = bytes.chunks_exact(4);
@@ -1308,58 +1347,46 @@ fn decoded_apart(
     (words, restored)
 }
 
+/// A build of `slots` (`decoded_apart`) kept, put back, and refused where the card, the weights or the knobs
+/// are not what they were.
+fn is_put_back(slots: usize) {
+    let dir = std::env::temp_dir().join(format!("tt-kept-builds-{}-{slots}", std::process::id()));
+    let at = dir.as_path();
+    let dir = Some(at);
+    let cards = slots.min(1) + 1;
+    let kept = || std::fs::read_dir(at.join("snapshots")).unwrap().count();
+    let (want, _) = decoded_apart(95, None, false, slots, false);
+    let same = |moved, n, what: &str| {
+        let got = decoded_apart(95, dir, moved, slots, false);
+        assert_eq!(got, (want.clone(), n), "{what}");
+    };
+    same(false, 0, "the first");
+    assert_eq!(kept(), cards, "one a card");
+    same(false, cards, "put back");
+    same(false, cards, "again");
+    // One tile more on each card first: every address after it is another.
+    same(true, 0, "moved");
+    same(true, cards, "moved again");
+    // Other weights of the same shapes, at the same places.
+    let (other, _) = decoded_apart(96, None, true, slots, false);
+    assert_ne!(other, want, "the control: other weights decode otherwise");
+    let got = decoded_apart(96, dir, true, slots, false);
+    assert_eq!(got, (other, 0), "other weights");
+    assert_eq!(kept(), cards, "each took the last one's place");
+    if slots < 2 {
+        // A knob nothing reads: the snapshot is another setup's all the same.
+        let got = decoded_apart(96, dir, true, slots, true);
+        assert_eq!(got.1, 0, "another knob");
+    }
+    std::fs::remove_dir_all(at).unwrap();
+}
+
 #[test]
 fn a_build_put_back_from_an_earlier_process_decodes_as_one_made_anew() {
-    for slots in [1, 2] {
-        let dir =
-            std::env::temp_dir().join(format!("tt-kept-builds-{}-{slots}", std::process::id()));
-        let at = dir.as_path();
-        let dir = Some(at);
-        let kept = || std::fs::read_dir(at.join("snapshots")).unwrap().count();
-        let (want, _) = decoded_apart(95, None, false, slots);
-        assert_eq!(
-            decoded_apart(95, dir, false, slots),
-            (want.clone(), 0),
-            "the first"
-        );
-        assert_eq!(kept(), 2, "one a card");
-        assert_eq!(
-            decoded_apart(95, dir, false, slots),
-            (want.clone(), 2),
-            "put back"
-        );
-        assert_eq!(
-            decoded_apart(95, dir, false, slots),
-            (want.clone(), 2),
-            "again"
-        );
-        // One tile more on each card first: every address after it is another.
-        assert_eq!(
-            decoded_apart(95, dir, true, slots),
-            (want.clone(), 0),
-            "moved"
-        );
-        assert_eq!(
-            decoded_apart(95, dir, true, slots),
-            (want.clone(), 2),
-            "moved again"
-        );
-        // Other weights of the same shapes, at the same places.
-        let (other, _) = decoded_apart(96, None, true, slots);
-        assert_ne!(other, want, "the control: other weights decode otherwise");
-        assert_eq!(
-            decoded_apart(96, dir, true, slots),
-            (other, 0),
-            "other weights"
-        );
-        assert_eq!(kept(), 2, "each took the last one's place");
-        if slots == 1 {
-            // A knob nothing reads: the snapshot is another setup's all the same.
-            std::env::set_var("TT_STEP388_KNOB", "1");
-            let got = decoded_apart(96, dir, true, slots);
-            std::env::remove_var("TT_STEP388_KNOB");
-            assert_eq!(got.1, 0, "another knob");
-        }
-        std::fs::remove_dir_all(at).unwrap();
-    }
+    [1, 2].into_iter().for_each(is_put_back);
+}
+
+#[test]
+fn a_generator_s_build_put_back_decodes_as_one_made_anew() {
+    is_put_back(0);
 }

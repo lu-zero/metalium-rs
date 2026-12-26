@@ -33,6 +33,7 @@
 use tt_device::{Transport, Window};
 use tt_isa::noc::{Noc0, NocCoord};
 
+use crate::codec::{Reader, Writer};
 use crate::graph::OpDesc;
 use crate::link::{
     Dest, Dir, Doorbell, Entry, Link, LinkError, Mover, Piece, QueueStream, RingShape, Signal,
@@ -181,6 +182,11 @@ struct Fold {
 /// writes what its card receives, through the E1s, not its own movers.
 fn exchange_desc(name: &'static str, sent: &[&DramTensor], into: &[&DramTensor]) -> OpDesc {
     OpDesc::new(name, sent.iter().copied(), into.iter().copied()).moved_by("E1")
+}
+
+/// What an exchange's transfer rings on the card it lands on, whose words are at `words`.
+fn arrived_at(words: NocCoord<Noc0>) -> Signal {
+    Signal::Tensix(words, tt_isa::dm::credit_word(ARRIVED))
 }
 
 /// A mesh trace: each card's session trace and the transfers its replay
@@ -1784,6 +1790,106 @@ impl MeshTrace {
 }
 
 impl<T: Transport> Mesh<T> {
+    /// The Ethernet tiles the exchanges go over: a snapshot is of a mesh joined as this one.
+    pub fn joined(&self) -> String {
+        let links = self.movers.each_ref().map(Mover::link);
+        format!("{links:?}")
+    }
+
+    /// `t` as [`Mesh::read_trace`] reads it, for a snapshot of both cards
+    /// (`Session::take_snapshot_beside`): which trace each card's is, and what its senders send.
+    /// Refused where a transfer is not what a capture makes ([`pack`]).
+    pub fn write_trace(&self, t: &MeshTrace, w: &mut Writer) -> Result<()> {
+        t.traces.iter().for_each(|id| w.u64(id.raw()));
+        for (s, list) in t.captured.lists.iter().enumerate() {
+            w.len(list.len());
+            for e in list {
+                let made = match e {
+                    Entry::Pieces { pieces, signal } => {
+                        (*signal == arrived_at(self.cards[1 - s].words)).then_some(pieces)
+                    }
+                    Entry::One(_) => None,
+                };
+                let ranges = made.and_then(|pieces| {
+                    let ranges = pieces.iter().map(|p| match (p.src, p.dst) {
+                        (Source::Dram(from), Dest::Dram(to)) => Some((from, to)),
+                        _ => None,
+                    });
+                    ranges.collect::<Option<Vec<_>>>()
+                });
+                let ranges = ranges.ok_or_else(|| {
+                    MeshError::Refused("a transfer a snapshot does not hold".into())
+                })?;
+                w.all(&ranges, |w, (from, to)| {
+                    for r in [from, to] {
+                        w.u64(r.channel().index().into());
+                        w.u64(r.offset());
+                    }
+                    w.u64(from.len());
+                });
+            }
+        }
+        w.all(&t.captured.exchanges, |w, x| {
+            w.text(&x.label);
+            (x.transfers.iter().chain(&x.pieces)).for_each(|&n| w.u64(n.into()));
+            (x.bytes.iter().chain(&x.tensor_bytes)).for_each(|&n| w.u64(n));
+        });
+        Ok(())
+    }
+
+    /// The trace [`Mesh::write_trace`] wrote, of a mesh [`Mesh::joined`] as this one, once each card has its
+    /// half (`Session::put_read`). `None` where `r` is not whole.
+    pub fn read_trace(&mut self, r: &mut Reader) -> Result<Option<MeshTrace>> {
+        let mut channels = Vec::new();
+        for (c, card) in self.cards.iter_mut().enumerate() {
+            channels.push(card.session.dram_channels().map_err(on(c))?);
+        }
+        let words = [0, 1].map(|c| self.cards[c].words);
+        let read = |r: &mut Reader| {
+            let traces = [TraceId::from_raw(r.u64()?), TraceId::from_raw(r.u64()?)];
+            let place = |r: &mut Reader, c: usize| {
+                let (channel, at) = (r.u64()?, r.u64()?);
+                let mut of = channels[c].iter();
+                let channel = of.find(|k| u64::from(k.index()) == channel)?;
+                Some((*channel, at))
+            };
+            let list = |r: &mut Reader, s: usize| {
+                r.all(|r| {
+                    let pieces = r.all(|r| {
+                        let (from, to, len) = (place(r, s)?, place(r, 1 - s)?, r.u64()?);
+                        Some(Piece {
+                            src: Source::Dram(from.0.range(from.1, len)?),
+                            dst: Dest::Dram(to.0.range(to.1, len)?),
+                            len: len.try_into().ok()?,
+                        })
+                    })?;
+                    let signal = arrived_at(words[1 - s]);
+                    Some(Entry::Pieces { pieces, signal })
+                })
+            };
+            let lists = [list(r, 0)?, list(r, 1)?];
+            let exchanges = r.all(|r| {
+                Some(ExchangeRecord {
+                    label: r.text()?.into(),
+                    transfers: [r.u32()?, r.u32()?],
+                    pieces: [r.u32()?, r.u32()?],
+                    bytes: [r.u64()?, r.u64()?],
+                    tensor_bytes: [r.u64()?, r.u64()?],
+                })
+            })?;
+            Some((traces, Captured { lists, exchanges }))
+        };
+        Ok(read(r).map(|(traces, captured)| {
+            let id = self.next_trace;
+            self.next_trace += 1;
+            MeshTrace {
+                traces,
+                captured,
+                id,
+            }
+        }))
+    }
+
     /// Release a mesh trace's session traces.
     pub fn release(&mut self, t: MeshTrace) -> Result<()> {
         for l in &mut self.loaded {
@@ -2068,7 +2174,7 @@ fn pack(
 ) -> Vec<Entry> {
     use crate::link::vectored_bytes;
     let max = u64::from(tt_isa::eth::mover::MAX_LEN);
-    let signal = Signal::Tensix(words, tt_isa::dm::credit_word(ARRIVED));
+    let signal = arrived_at(words);
     let piece =
         |src: tt_isa::dram::DramRange, dst: tt_isa::dram::DramRange, at: u64, len: u64| Piece {
             src: Source::Dram(src.channel().range(src.offset() + at, len).expect("inside")),

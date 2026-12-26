@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use burn::tensor::TensorMetadata;
 use burn::tensor::{DType, Int, Tensor, TensorData, TensorPrimitive};
 use burn_tt::mesh_pair::{exchange_many, PairStateTraces};
+use burn_tt::snapshot::Point;
 use burn_tt::{InputPayload, OutputPayload, SharedStateTraces, TtBackend, TtDevice, TtTensor};
 use rayon::prelude::*;
 
@@ -149,6 +150,11 @@ impl<B: TracedBackend> Link<B> for Ethernet {
     }
 }
 
+/// The name in a snapshot of set `i`'s trace of `key`.
+fn kept_name(i: usize, key: Key) -> String {
+    format!("{i} {key:?}")
+}
+
 /// Traces over one state: a card's, or both cards'.
 enum Set {
     One(SharedStateTraces<Key>),
@@ -168,7 +174,11 @@ impl Set {
         devices: &[TtDevice],
         cache: &ShardedCache<B>,
     ) -> Result<Self, GenerateError> {
-        let mut state = native_state(cache.state().to_vec());
+        Self::over(devices, native_state(cache.state().to_vec()))
+    }
+
+    /// Traces over `state`, `[card]` its tensors.
+    fn over(devices: &[TtDevice], mut state: Vec<Vec<TtTensor>>) -> Result<Self, GenerateError> {
         Ok(match *devices {
             [_] => Set::One(SharedStateTraces::new(state.remove(0))?),
             [a, b] => Set::Pair(Box::new(PairStateTraces::new([a, b], both(state))?)),
@@ -178,6 +188,39 @@ impl Set {
                     devices.len()
                 )))
             }
+        })
+    }
+
+    /// Every trace it has, by its name as set `i`'s.
+    fn traces(&self, i: usize) -> Vec<(String, burn_tt::snapshot::Trace<'_>)> {
+        match self {
+            Set::One(set) => (set.traces())
+                .map(|(&key, t)| (kept_name(i, key), t.into()))
+                .collect(),
+            Set::Pair(set) => (set.traces())
+                .map(|(&key, t)| (kept_name(i, key), t.into()))
+                .collect(),
+        }
+    }
+
+    /// The traces of `keys` that [`Self::traces`] named, taken from `kept`, which has them.
+    fn with_traces(
+        self,
+        i: usize,
+        keys: &[Key],
+        kept: &mut burn_tt::snapshot::Restored,
+    ) -> Result<Self, GenerateError> {
+        fn of<T>(
+            i: usize,
+            keys: &[Key],
+            traces: &mut std::collections::HashMap<String, T>,
+        ) -> Vec<(Key, T)> {
+            let take = |&key: &Key| Some((key, traces.remove(&kept_name(i, key))?));
+            keys.iter().filter_map(take).collect()
+        }
+        Ok(match self {
+            Set::One(set) => Set::One(set.with_traces(of(i, keys, &mut kept.traces))?),
+            Set::Pair(set) => Set::Pair(Box::new(set.with_traces(of(i, keys, &mut kept.pairs))?)),
         })
     }
 
@@ -374,7 +417,119 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
     /// Capture every pass `plan` names, under the performance contract.
     pub fn new(model: &'m ShardedGlimmer<B>, plan: &Plan) -> Result<Self, GenerateError> {
         plan.check()?;
-        burn_tt::with_numerics(burn_tt::Numerics::Performance, || Self::build(model, plan))
+        burn_tt::with_numerics(burn_tt::Numerics::Performance, || {
+            let devices = model.devices();
+            let landed = |what: &str| -> Result<(), GenerateError> {
+                for d in &devices {
+                    B::sync(d).map_err(|e| GenerateError::Refused(format!("{what}: {e:?}")))?;
+                }
+                Ok(())
+            };
+            // Where a build that is the last one's begins, that one's traces are put back in its place.
+            let point = match model.snapshot_identity() {
+                Some(of) if burn_tt::snapshot::enabled() => {
+                    landed("the weights")?;
+                    Point::here(&devices, &of, &format!("{plan:?}"))
+                }
+                _ => None,
+            };
+            if let Some(point) = &point {
+                if let Some(kept) = point.restore(&[Self::named(plan)]) {
+                    if let Some(traced) = Self::put_back(model, plan, &devices, kept)? {
+                        return Ok(traced);
+                    }
+                }
+            }
+            let built = Self::build(model, plan)?;
+            if let Some(point) = point {
+                landed("the traces' build")?;
+                built.save_build(point);
+            }
+            Ok(built)
+        })
+    }
+
+    /// The sets a build over `plan` has: the staging cache's, and the slots' where they are not one.
+    fn sets_of(plan: &Plan) -> usize {
+        1 + usize::from(plan.slots > 1)
+    }
+
+    /// Set `i`'s traces.
+    fn keys(plan: &Plan, i: usize) -> Vec<Key> {
+        let steps = plan.lens.iter().map(|&len| Key::Step(len));
+        let steps = steps.filter(|_| i + 1 == Self::sets_of(plan));
+        let chunks = plan.chunk_keys().map(|(c, len)| Key::Chunk { c, len });
+        steps.chain(chunks.filter(|_| i == 0)).collect()
+    }
+
+    /// The names in a snapshot of every trace of a build.
+    fn named(plan: &Plan) -> Vec<String> {
+        let of = |i| {
+            Self::keys(plan, i)
+                .into_iter()
+                .map(move |key| kept_name(i, key))
+        };
+        (0..Self::sets_of(plan)).flat_map(of).collect()
+    }
+
+    /// Keep what was just built for the next process ([`Self::put_back`]): each set's state on each card,
+    /// then the slots' own rings, which are as many tensors.
+    fn save_build(&self, point: Point) {
+        // Rings of zeros nothing has read yet are not on the cards.
+        self.rings
+            .iter()
+            .flatten()
+            .for_each(TtTensor::ensure_resident);
+        let states = self.sets.iter().flat_map(Set::state);
+        let tensors: Vec<TtTensor> = (states.flatten().cloned())
+            .chain(self.rings.iter().flatten().cloned())
+            .collect();
+        let sets = self.sets.iter().enumerate();
+        let traces: Vec<_> = sets.flat_map(|(i, set)| set.traces(i)).collect();
+        point.save(&tensors, &traces);
+    }
+
+    /// The build [`Self::save_build`] kept. `None` where it is not one over `plan`: nothing of it is left on the cards
+    /// then.
+    fn put_back(
+        model: &'m ShardedGlimmer<B>,
+        plan: &Plan,
+        devices: &[TtDevice],
+        mut kept: burn_tt::snapshot::Restored,
+    ) -> Result<Option<Self>, GenerateError> {
+        let (n, cards) = (Self::sets_of(plan), devices.len());
+        let groups = n + usize::from(plan.slots > 1);
+        let each = 2 * model.depth();
+        if kept.tensors.len() != groups * cards * each {
+            return Ok(None);
+        }
+        let mut tensors = std::mem::take(&mut kept.tensors).into_iter();
+        let mut on_cards = || -> Vec<Vec<TtTensor>> {
+            let card = |_| tensors.by_ref().take(each).collect();
+            (0..cards).map(card).collect()
+        };
+        let mut sets = Vec::with_capacity(n);
+        for i in 0..n {
+            let keys = Self::keys(plan, i);
+            sets.push(Set::over(devices, on_cards())?.with_traces(i, &keys, &mut kept)?);
+        }
+        let rings = match plan.slots {
+            1 => Vec::new(),
+            _ => on_cards(),
+        };
+        Ok(Some(Self {
+            model,
+            plan: plan.clone(),
+            devices: devices.to_vec(),
+            _caches: Vec::new(),
+            sets,
+            rings,
+            prompts: vec![Default::default(); plan.slots],
+            staged: RefCell::default(),
+            fed: RefCell::new(vec![Vec::new(); plan.slots]),
+            host: RefCell::default(),
+            chose: RefCell::default(),
+        }))
     }
 
     fn build(model: &'m ShardedGlimmer<B>, plan: &Plan) -> Result<Self, GenerateError> {

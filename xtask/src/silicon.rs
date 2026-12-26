@@ -755,6 +755,7 @@ pub const SMOKE: &[&str] = &[
     "step388_layer_pipeline::",
     // Traces put back in another process (traced-execution.md, "Trace snapshots").
     "step471_trace_snapshot::",
+    "step474_pair_snapshot::",
     // A batch selected on the card from a resident dataset (`burn_tt::resident`).
     "step300_resident_batch::",
     // A decode step's keys and values, a head a row, written into a position-major cache's row by
@@ -1322,6 +1323,7 @@ const TWO_CARD_BINARIES: &[&str] = &[
     "step294_dp_mnist",
     "step296_dp_ethernet",
     "step388_layer_pipeline",
+    "step474_pair_snapshot",
     "silicon_two_cards",
     "silicon_eth_link",
     "silicon_eth_clock",

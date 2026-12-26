@@ -1449,6 +1449,22 @@ fn sim_chips_factory(
         fn release_trace(&mut self, trace: u64) {
             self.buffers.release_trace(&mut self.session, trace)
         }
+        fn snapshot_state(&mut self) -> Result<Vec<u8>, TtError> {
+            self.buffers.snapshot_state(&mut self.session)
+        }
+        fn take_snapshot(&mut self, start: &[u8]) -> Result<burn_tt::EngineSnapshot, TtError> {
+            self.buffers.take_snapshot(&mut self.session, start, &[])
+        }
+        fn put_snapshot(
+            &mut self,
+            start: &[u8],
+            state: &[u8],
+            contents: &[u8],
+        ) -> Result<(), TtError> {
+            let (b, s) = (&mut self.buffers, &mut self.session);
+            let read = b.read_snapshot(s, start, state, contents.len(), &[])?;
+            b.put_read(s, read, contents)
+        }
         fn set_op_label(&mut self, label: &'static str) {
             self.session.set_op_label(label);
         }

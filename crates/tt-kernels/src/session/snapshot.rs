@@ -9,8 +9,9 @@
 //! the session's own tensors, the traces, and the GDDR contents of all that was allocated since. What the
 //! next op, capture or replay does is what it would have done after the build.
 //!
-//! What a snapshot cannot hold is refused by name, when it is taken: an exchange with another card, a
-//! list that moves host memory, a tensor of before the build that was freed during it.
+//! What a snapshot cannot hold is refused by name, when it is taken: a list that moves host memory, a tensor
+//! of before the build that was freed during it, and an exchange with another card unless both cards' are
+//! taken together ([`crate::mesh::Mesh::write_trace`]): each waits for the other's.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -27,7 +28,7 @@ use crate::trace::{Composition, Trace, UnitTrace};
 
 /// The format of what [`Session::take_snapshot`] gives: raise it whenever its bytes, or what they
 /// mean, change.
-pub const SNAPSHOT_VERSION: u32 = 2;
+pub const SNAPSHOT_VERSION: u32 = 3;
 
 /// What a build added to a session, as [`Session::put_snapshot`] takes it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -36,6 +37,16 @@ pub struct Snapshot {
     pub state: Vec<u8>,
     /// The bytes of the GDDR ranges `state` lists, one after another.
     pub contents: Vec<u8>,
+}
+
+/// A snapshot read and found this session's ([`Session::read_snapshot`]).
+pub struct ReadSnapshot {
+    ranges: Ranges,
+    alloc: FreeSnapshot,
+    narrow_next: usize,
+    tables: Tables,
+    caches: Vec<crate::program_cache::ProgramCache>,
+    traces: Vec<(u64, Trace)>,
 }
 
 /// Why no snapshot was taken or put: the session is as it was.
@@ -177,6 +188,16 @@ impl<T: Transport> Session<T> {
     /// What the session gained since `start` ([`Session::snapshot_state`]): its traces, and the rest a
     /// later session needs to be as this one is ([`Session::put_snapshot`]). Changes nothing here.
     pub fn take_snapshot(&mut self, start: &[u8]) -> Result<Snapshot, TensorError> {
+        self.take_snapshot_beside(start, &[])
+    }
+
+    /// [`Session::take_snapshot`] of a card whose traces `meshed` exchange with the other card, whose own
+    /// snapshot is taken with it ([`crate::mesh::Mesh::write_trace`]).
+    pub fn take_snapshot_beside(
+        &mut self,
+        start: &[u8],
+        meshed: &[crate::trace::TraceId],
+    ) -> Result<Snapshot, TensorError> {
         self.quiet()?;
         let channels = self.dram_state()?.alloc.channels().to_vec();
         let of = &channels[..];
@@ -214,7 +235,8 @@ impl<T: Transport> Session<T> {
         ids.sort_unstable();
         body.len(ids.len());
         for id in ids {
-            self.write_trace(id, &mut body, &mut programs)?;
+            let with_peer = meshed.iter().any(|m| m.raw() == id);
+            self.write_trace(id, with_peer, &mut body, &mut programs)?;
         }
 
         let mut w = Writer::default();
@@ -246,6 +268,20 @@ impl<T: Transport> Session<T> {
         state: &[u8],
         contents: &[u8],
     ) -> Result<(), TensorError> {
+        let read = self.read_snapshot(start, held, state, contents.len(), &[])?;
+        self.put_read(read, contents)
+    }
+
+    /// The first half of [`Session::put_snapshot`], which changes nothing of the session: `state` read, its
+    /// `bytes` of contents, every trace that exchanges with the other card one of `meshed`.
+    pub fn read_snapshot(
+        &mut self,
+        start: &[u8],
+        held: &[&Placement],
+        state: &[u8],
+        bytes: usize,
+        meshed: &[crate::trace::TraceId],
+    ) -> Result<ReadSnapshot, TensorError> {
         if self.snapshot_state(held)? != start {
             return Err(refused(
                 "what is on the card is not what was there when the snapshot was made",
@@ -268,7 +304,7 @@ impl<T: Transport> Session<T> {
             .all(|r| Some((r.size()?, r.u64()?, r.u64()?)))
             .ok_or_else(whole)?;
         let ranges = Ranges::of(ranges);
-        if ranges.minus(&free).bytes() > 0 || ranges.bytes() != contents.len() as u64 {
+        if ranges.minus(&free).bytes() > 0 || ranges.bytes() != bytes as u64 {
             return Err(whole());
         }
         let (alloc, narrow_next) = read_alloc(r, of).ok_or_else(whole)?;
@@ -286,7 +322,35 @@ impl<T: Transport> Session<T> {
             .all(|r| read_trace(r, of, &programs, &generations, epoch))
             .filter(|_| r.0.is_empty())
             .ok_or_else(whole)?;
+        let known = |id: &u64| meshed.iter().any(|m| m.raw() == *id);
+        if traces
+            .iter()
+            .any(|(id, with_peer, _)| *with_peer != known(id))
+        {
+            return Err(refused(
+                "a trace that exchanges, and not both cards' halves",
+            ));
+        }
+        Ok(ReadSnapshot {
+            ranges,
+            alloc,
+            narrow_next,
+            tables,
+            caches,
+            traces: traces.into_iter().map(|(id, _, t)| (id, t)).collect(),
+        })
+    }
 
+    /// The second half: the session made what `read` says, just read here, with its `contents`.
+    pub fn put_read(&mut self, read: ReadSnapshot, contents: &[u8]) -> Result<(), TensorError> {
+        let ReadSnapshot {
+            ranges,
+            alloc,
+            narrow_next,
+            tables,
+            caches,
+            traces,
+        } = read;
         self.ranges_from_host(&ranges, contents)?;
         // Nothing queued runs a program: each may be written where the snapshot's cache has it.
         let Session { dev, units, .. } = self;
@@ -469,6 +533,7 @@ impl<T: Transport> Session<T> {
     fn write_trace(
         &self,
         id: u64,
+        with_peer: bool,
         w: &mut Writer,
         programs: &mut Programs,
     ) -> Result<(), TensorError> {
@@ -480,7 +545,9 @@ impl<T: Transport> Session<T> {
             Some("is a plan pass's")
         } else if t.within {
             Some("was captured within another")
-        } else if !t.exchanged.is_empty() || t.ops.iter().any(|o| o.desc.agent.is_some()) {
+        } else if !with_peer
+            && (!t.exchanged.is_empty() || t.ops.iter().any(|o| o.desc.agent.is_some()))
+        {
             Some("exchanges with another card")
         } else if (t.units.iter().flatten()).any(|u| {
             [op::HOST_READ, op::HOST_WRITE]
@@ -495,15 +562,18 @@ impl<T: Transport> Session<T> {
             return Err(refused(format!("trace {id} {why}")));
         }
         w.u64(id);
+        w.flag(with_peer);
         w.u64(t.barriers.into());
         t.free_at_end.write_to(w);
         w.all(&t.freed, |w, p| p.write_to(w));
         let scratch: Vec<_> = t.scratch.iter().collect();
-        w.all(&scratch, |w, &(c, at, len)| {
-            w.len(c);
-            w.u64(at);
-            w.u64(len);
-        });
+        for ranges in [&scratch, &t.exchanged] {
+            w.all(ranges, |w, &(c, at, len)| {
+                w.len(c);
+                w.u64(at);
+                w.u64(len);
+            });
+        }
         w.len(t.units.len());
         for (unit, ut) in self.units.iter().zip(&t.units) {
             w.flag(ut.is_some());
@@ -701,19 +771,22 @@ fn read_unit(
     })
 }
 
-/// A trace [`Session::write_trace`] wrote, on units of the cache `generations`.
+/// A trace [`Session::write_trace`] wrote, on units of the cache `generations`, and whether it exchanges
+/// with the other card.
 fn read_trace(
     r: &mut Reader,
     of: &[tt_isa::dram::DramChannel],
     known: &[(Arc<[u32]>, u64)],
     generations: &[u64],
     epoch: u64,
-) -> Option<(u64, Trace)> {
+) -> Option<(u64, bool, Trace)> {
     let id = r.u64()?;
+    let with_peer = r.flag()?;
     let barriers = r.u32()?;
     let free_at_end = FreeSnapshot::read_from(r, of)?;
     let freed = r.all(|r| Placement::read_from(r, of))?;
-    let scratch = r.all(|r| Some((r.size()?, r.u64()?, r.u64()?)))?;
+    let ranges = |r: &mut Reader| r.all(|r| Some((r.size()?, r.u64()?, r.u64()?)));
+    let (scratch, exchanged) = (ranges(r)?, ranges(r)?);
     if r.size()? != generations.len() {
         return None;
     }
@@ -731,12 +804,12 @@ fn read_trace(
         free_at_end,
         freed,
         scratch: Ranges::of(scratch),
-        exchanged: Vec::new(),
+        exchanged,
         within: false,
         ops: Vec::new(),
         unit_barriers: Vec::new(),
         unstored: None,
         store_landed: true,
     };
-    Some((id, trace))
+    Some((id, with_peer, trace))
 }

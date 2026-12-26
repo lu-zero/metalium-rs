@@ -80,6 +80,10 @@ pub trait Weights {
     /// `[inputs, sum of the outputs]`.
     fn joined(&self, parts: &[(&str, Range<usize>)], inputs: Range<usize>) -> Arc<dyn RowSource>;
     fn vector(&self, name: &str) -> Vec<f32>;
+    /// The files they are read from ([`burn_tt::snapshot::files`]), if they are.
+    fn files(&self) -> String {
+        String::new()
+    }
 }
 
 /// Puts the matrix a source gives on a device, in the format it is held in.
@@ -264,6 +268,8 @@ pub struct ShardedGlimmer<B: Backend> {
     kv: DType,
     /// Whether passes attend by `burn_tt::attention_bounded`: `None`, where a card has it.
     bounded: Option<bool>,
+    /// [`Weights::files`]: empty, and no trace snapshot is kept, where there are none.
+    files: String,
 }
 
 /// Every shard's keys and values, and what its steps index them with.
@@ -912,11 +918,29 @@ impl<B: Backend> ShardedGlimmer<B> {
             operand: storage.operand,
             kv: storage.kv,
             bounded: None,
+            files: weights.files(),
         }
     }
 
     pub fn config(&self) -> &GlimmerConfig {
         &self.config
+    }
+
+    /// What its traces' snapshots are of (`FixedShapeDecoder::snapshot_identity`).
+    pub fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity> {
+        (!self.files.is_empty()).then(|| burn_tt::snapshot::Identity {
+            model: format!(
+                "Glimmer {:?} {} {} {} {:?} {:?} {:?}",
+                self.config,
+                self.depth(),
+                self.shards.len(),
+                self.of,
+                self.operand,
+                self.kv,
+                self.bounded
+            ),
+            files: self.files.clone(),
+        })
     }
 
     pub fn depth(&self) -> usize {

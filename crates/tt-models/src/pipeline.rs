@@ -12,15 +12,15 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use burn::tensor::backend::Backend;
-use burn::tensor::{DType, Int, Tensor, TensorMetadata, TensorPrimitive};
+use burn::tensor::{DType, Int, Tensor};
 use burn_tt::mesh_pair::{run_slot, send_into, Slot};
 use burn_tt::snapshot::Point;
 use burn_tt::{InputPayload, OutputPayload, SharedStateTraces, Tt, TtDevice, TtTensor};
 
 use crate::generate::{
-    check_request, check_sampler, choose_among, choose_on_host, chunk_inputs,
+    cache_over, check_request, check_sampler, choose_among, choose_on_host, chunk_inputs,
     clear_unprotected_programs, float, float_input, greedy, host_rows, host_tensor, ids, index,
-    input, keeps, logits, noted, padded, schedule_from, sequence, token, try_read,
+    input, keeps, logits, noted, padded, schedule_from, sequence, snapshot_point, token, try_read,
     with_chunk_reuse, CatchUp, Choices, Chunk, Draws, FixedShapeCache, FixedShapeDecoder,
     GenerateError, Generation, Kept, Key, SampledChoices, Sampler, Shapes, Tokens, TracedBackend,
 };
@@ -1555,16 +1555,8 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> Stage<'m, M, B> {
         // Whether this stage's chunks take the token after each row.
         let follows = last_stage && held > 0;
         // Where a build that is the last one's begins, that one's traces are put back in its place.
-        let point = match model.snapshot_identity() {
-            Some(of) if burn_tt::snapshot::enabled() => {
-                B::sync(device).map_err(|e| {
-                    GenerateError::Refused(format!("stage {s}, its weights: {e:?}"))
-                })?;
-                let build = format!("stage {s}, {lanes} slots of {shapes:?}, {guesses} guesses");
-                Point::here(*device, &of, &build)
-            }
-            _ => None,
-        };
+        let build = format!("stage {s}, {lanes} slots of {shapes:?}, {guesses} guesses");
+        let point = snapshot_point::<B, M>(model, &build, device)?;
         let every: Vec<Key> = (keys.iter().copied())
             .chain((rounds.clone().filter(|_| follows)).map(|&len| Key::Guess(len)))
             .chain((held > 0).then_some(Key::Settle))
@@ -1576,7 +1568,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> Stage<'m, M, B> {
         if let Some(point) = &point {
             let named = |i: usize| every.iter().map(move |key| snapshot_name(i, *key));
             let named: Vec<String> = (0..lanes).flat_map(named).collect();
-            if let Some(kept) = point.restore(&named) {
+            if let Some(kept) = point.restore(&[named]) {
                 let stage = Self::put_back(model, kept, &every, &sizes, shapes, lanes, device);
                 if let Some(stage) = stage? {
                     return Ok((Self { held, ..stage }, None));
@@ -1788,7 +1780,7 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> Stage<'m, M, B> {
         let lanes = self.lanes.iter().enumerate();
         let traces = lanes.flat_map(|(i, lane)| {
             let traces = lane.set.traces();
-            traces.map(move |(&key, trace)| (snapshot_name(i, key), trace))
+            traces.map(move |(&key, trace)| (snapshot_name(i, key), trace.into()))
         });
         point.save(&tensors, &traces.collect::<Vec<_>>());
     }
@@ -1809,22 +1801,10 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> Stage<'m, M, B> {
         let mut tensors = std::mem::take(&mut kept.tensors).into_iter();
         let mut built = Vec::with_capacity(lanes);
         for i in 0..lanes {
-            // For what a cache is besides its state; the state it made is dropped.
-            let mut cache = model.new_cache(shapes.max_len, device);
-            let shape = |t: &Tensor<B, 4>| (t.dims().to_vec(), t.dtype());
-            let made: Vec<_> = cache.state().iter().map(shape).collect();
-            let state: Vec<TtTensor> = tensors.by_ref().take(made.len()).collect();
-            let of = |t: &TtTensor| {
-                Tensor::<B, 4>::new(TensorPrimitive::Float(B::from_native(t.clone())))
-            };
-            let alike = |(t, made): (&TtTensor, &(Vec<usize>, DType))| {
-                t.shape().to_vec() == made.0 && t.dtype() == made.1
-            };
-            if state.len() != made.len() || !state.iter().zip(&made).all(alike) {
-                return Ok(None);
-            }
-            cache.set_state(state.iter().map(of).collect());
-            let Some(own) = crate::generate::Kept::over(&cache, &mut tensors) else {
+            let max_len = shapes.max_len;
+            let Some((cache, state, own)) =
+                cache_over::<B, M>(model, max_len, &mut tensors, device)
+            else {
                 return Ok(None);
             };
             let mut traces = Vec::with_capacity(every.len());
@@ -2277,6 +2257,10 @@ mod tests {
 
         impl FixedShapeDecoder<TtBackend> for MockStage {
             type Cache = MockCache;
+
+            fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity> {
+                None
+            }
 
             fn numerics(&self) -> Option<Numerics> {
                 self.numerics

@@ -1981,6 +1981,10 @@ pub struct Qwen35<B: Backend> {
     /// The full-attention layers' KV cache dtype where it is not the stream's: BF16 under the
     /// performance contract ([`Qwen35::for_inference`], as `Llama`'s). Not a parameter.
     kv: Option<DType>,
+    /// What it was loaded from ([`burn_tt::snapshot::files`]); empty where that is not known, and it keeps no
+    /// trace snapshot then.
+    #[module(skip)]
+    files: String,
 }
 
 /// Widens every float parameter to F32.
@@ -2011,6 +2015,7 @@ impl<B: Backend> Qwen35<B> {
             lm_head: (!config.tied_head).then(|| linear(config.hidden, config.vocab, device)),
             config: *config,
             numerics: None,
+            files: String::new(),
             stream: None,
             kv: None,
         }
@@ -2091,10 +2096,12 @@ impl<B: Backend> Qwen35<B> {
                 ignore: &ignore,
             },
         )?;
-        let model = match precision {
+        let mut model = match precision {
             Precision::Bf16 => model,
             Precision::F32 => model.map(&mut ToF32),
         };
+        let files = weights_files(weights, files);
+        model.files = burn_tt::snapshot::files(&files).unwrap_or_default();
         Ok((model.prepared(), loaded))
     }
 
@@ -2676,6 +2683,17 @@ impl<B: Backend> FixedShapeDecoder<B> for Qwen35<B> {
         self.numerics
     }
 
+    /// All that is skipped as no parameter. A model of random weights keeps none.
+    fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity> {
+        (!self.files.is_empty()).then(|| burn_tt::snapshot::Identity {
+            model: format!(
+                "Qwen35 {:?} {:?} {:?} {:?}",
+                self.config, self.numerics, self.stream, self.kv
+            ),
+            files: self.files.clone(),
+        })
+    }
+
     /// A cache whose keys and values are in the contract's dtype ([`Qwen35::kv_dtype`]), its
     /// rotary table in the stream's.
     fn new_cache(&self, max_len: usize, device: &B::Device) -> HybridCache<B> {
@@ -2714,6 +2732,10 @@ pub struct UnmaskedPadding<'a, B: Backend>(pub &'a Qwen35<B>);
 
 impl<B: Backend> FixedShapeDecoder<B> for UnmaskedPadding<'_, B> {
     type Cache = HybridCache<B>;
+
+    fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity> {
+        None
+    }
 
     fn new_cache(&self, max_len: usize, device: &B::Device) -> HybridCache<B> {
         self.0.new_cache(max_len, device)

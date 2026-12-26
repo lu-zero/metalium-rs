@@ -592,6 +592,10 @@ pub struct Llama<B: Backend> {
     /// ([`Llama::for_inference`]), each step's keys and values rounded once as they are written
     /// and attention reading them as they lie (`burn_tt::attention_wide`). Not a parameter.
     kv: Option<DType>,
+    /// What it was loaded from ([`burn_tt::snapshot::files`]); empty where that is not known, and it keeps no
+    /// trace snapshot then.
+    #[module(skip)]
+    files: String,
 }
 
 /// Widens every float parameter to F32.
@@ -616,6 +620,7 @@ impl<B: Backend> Llama<B> {
             lm_head: (!config.tied_head).then(|| linear(config.hidden, config.vocab, device)),
             config: *config,
             numerics: None,
+            files: String::new(),
             operand: None,
             stream: None,
             kv: None,
@@ -762,7 +767,8 @@ impl<B: Backend> Llama<B> {
             Precision::Bf16 => model,
             Precision::F32 => model.map(&mut ToF32),
         };
-        Ok((model, loaded))
+        let files = burn_tt::snapshot::files(&[weights_path(weights)]).unwrap_or_default();
+        Ok((Self { files, ..model }, loaded))
     }
 
     /// SmolLM2-1.7B-Instruct ([`SMOLLM2_1_7B_INSTRUCT`], `cargo xtask fetch-weights --model
@@ -1205,6 +1211,17 @@ impl<B: Backend> FixedShapeDecoder<B> for Llama<B> {
 
     fn numerics(&self) -> Option<burn_tt::Numerics> {
         self.numerics
+    }
+
+    /// All that is skipped as no parameter. A model of random weights keeps none.
+    fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity> {
+        (!self.files.is_empty()).then(|| burn_tt::snapshot::Identity {
+            model: format!(
+                "Llama {:?} {:?} {:?} {:?} {:?}",
+                self.config, self.numerics, self.operand, self.stream, self.kv
+            ),
+            files: self.files.clone(),
+        })
     }
 
     /// A cache in the contract's dtype ([`Llama::kv_dtype`]), its rotary table in the stream's.

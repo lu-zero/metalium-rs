@@ -744,6 +744,10 @@ pub struct Inkling<B: Backend> {
     /// The numeric contract the model was made for ([`Inkling::for_inference`]), or `None`.
     #[module(skip)]
     numerics: Option<burn_tt::Numerics>,
+    /// What it was loaded from ([`burn_tt::snapshot::files`]); empty where that is not known, and it keeps no
+    /// trace snapshot then.
+    #[module(skip)]
+    files: String,
 }
 
 impl<B: Backend> Layer<B> {
@@ -2268,6 +2272,7 @@ impl<B: Backend> Inkling<B> {
             ones_hidden: Param::from_tensor(Tensor::ones([config.hidden], device)),
             ones_head: Param::from_tensor(Tensor::ones([config.head_dim], device)),
             numerics: None,
+            files: String::new(),
         }
     }
 
@@ -2371,6 +2376,7 @@ impl<B: Backend> Inkling<B> {
                 path: Vec::new(),
             })
             .prepared();
+        model.files = burn_tt::snapshot::files(&path).unwrap_or_default();
         // The pieces, each `width` rows of the vocabulary (whole tiles), the last the rest.
         let width = config.vocab.div_ceil(parts).div_ceil(32) * 32;
         for (name, bits, shape) in stashed {
@@ -3415,6 +3421,20 @@ impl<B: Backend> FixedShapeDecoder<B> for Inkling<B> {
 
     fn numerics(&self) -> Option<burn_tt::Numerics> {
         self.numerics
+    }
+
+    /// All that is skipped as no parameter. A model of random weights keeps none.
+    fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity> {
+        (!self.files.is_empty()).then(|| burn_tt::snapshot::Identity {
+            model: format!(
+                "Inkling {:?} {:?} {} {}",
+                self.config,
+                self.numerics,
+                self.embed_parts.len(),
+                self.bank.is_some()
+            ),
+            files: self.files.clone(),
+        })
     }
 
     /// A cache whose keys and values are in the contract's dtype: BF16 under the performance

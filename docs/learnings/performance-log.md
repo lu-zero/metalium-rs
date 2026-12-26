@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [Two servers' starts from saved traces, weights packed by the strip](#two-servers-starts-from-saved-traces-weights-packed-by-the-strip-2026-12-26-cards-0-and-1) | 2026-12-26 | Qwen4 at 131,072 positions ready in 45 s, Muse Glimmer at 263,040 in 43 s; from empty caches 559 and 803 s |
 | [The wait before a base address, and the instruction prefetchers: both killed](#the-wait-before-a-base-address-and-the-instruction-prefetchers-both-killed-2026-12-26-card-0) | 2026-12-26 | under 1% in a Glimmer and a Qwen4 chunk of four layers; the waits are not needed for the right bits |
 | [Four hazards from the instruction set's documentation](#four-hazards-from-the-instruction-sets-documentation-2026-12-25-card-0) | 2026-12-25 | no speed lost in a Glimmer chunk and step or a Qwen4 step of four layers; scopes left on the flag stack make a remainder wrong |
 | [Qwen4-35B-A3B: a server's start from saved traces](#qwen4-35b-a3b-a-servers-start-from-saved-traces-2026-12-26-cards-0-and-1) | 2026-12-26 | `TT_TRACE_SNAPSHOTS=1`, 131,072 positions: ready in 90 s, not 241; the traces in 7.7 s, not 147.6; the same replies |
@@ -352,6 +353,35 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## Two servers' starts from saved traces, weights packed by the strip (2026-12-26, cards 0 and 1)
+
+`tt-serve` as served, performance contract, release, at `a34e2bed`: Qwen4-35B-A3B at 131,072 positions (one slot, a layer pipeline) and
+Muse Glimmer 1.5 at 263,040 (four slots, tensor parallel). Each model twice on a `TT_CACHE_DIR` of its own, empty at first, with
+`TT_TRACE_SNAPSHOTS=1` and `TT_PROBE_TRACE_DIGEST=1`, both cards reset before each start; each start once. Host times; other
+sessions' wrapped builds were paused.
+
+| | Qwen4, empty cache | Qwen4, saved traces | Glimmer, empty cache | Glimmer, saved traces |
+|---|--:|--:|--:|--:|
+| Ready to serve | 559 s | **45 s** | 803 s | **43 s** |
+| Load | 35.0 s | 30.0 s | 1.9 s | 1.6 s |
+| Trace build, or putting back | 511.4 s | 5.8 s | 794.8 s | 37.8 s |
+| Weight files in the page cache at the start | 5.8 of 60.2 GB | 38.8 | 23.7 of 59.6 GB | 48.6 |
+| Load average (1 minute) at the start | 8.3 | 2.3 | 1.9 | 1.4 |
+| First text, prompt of about 10,000 tokens | 6.82 s | 6.65 s | 6.23 s | 4.88 s |
+| A token after it, mean of 48 | 45.0 ms | 44.6 ms | 52.0 ms | 52.1 ms |
+
+- The same text for the same four greedy prompts in both starts of a model; Qwen4's is also what it was before the strip packing
+  (the entry below).
+- **Qwen4's load is 30-35 s, 72-95 s before** its weights were packed by the strip and both cards loaded at once. The host was
+  less busy than for the older runs, so not all of it is the change. Of the 30 s, a card's thread packs for 15 and sends for 5;
+  the stage's own thread waits for it 13-14. What the rest goes to is not split.
+- **Glimmer's load is in its second line:** it queues its weights and returns, and the snapshot waits for them, about 28 s
+  (`Wait`; 24 s of packing a card). The traces themselves take 9.9 s: 27.72 GB, 5.3 s to read and 4.6 s more onto the cards.
+- Glimmer's file is 27.72 GB, 9.7 GB on disk without its zeros, and takes 48.0 s off the cards. Qwen4's two are 11.45 GB.
+- No start of Glimmer with cached choices and no saved traces was timed.
+- Gates: `step306_packed_upload` (5, `1798264539`), `step473_eight_bit_formats` (2, `1798264545`; its first run on a card),
+  `step388_layer_pipeline`'s one-card build put back (`1798264547`), `step474_pair_snapshot` (`1798264556`).
 
 ## The wait before a base address, and the instruction prefetchers: both killed (2026-12-26, card 0)
 

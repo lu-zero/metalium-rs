@@ -1393,7 +1393,7 @@ pub trait Engine {
     fn take_snapshot(&mut self, _start: &[u8]) -> Result<EngineSnapshot, TtError> {
         Err(no_traces())
     }
-    /// Be the engine a snapshot was taken of ([`DramBuffers::put_snapshot`]).
+    /// Be the engine a snapshot was taken of ([`DramBuffers::read_snapshot`], [`DramBuffers::put_read`]).
     fn put_snapshot(
         &mut self,
         _start: &[u8],
@@ -1595,10 +1595,16 @@ impl Tables {
     }
 }
 
+/// A snapshot read and found this engine's ([`DramBuffers::read_snapshot`]).
+pub struct ReadEngine {
+    session: tt_kernels::session::ReadSnapshot,
+    tables: Tables,
+}
+
 /// What a build added to an engine ([`DramBuffers::take_snapshot`]).
 #[derive(Clone, Debug, Default)]
 pub struct EngineSnapshot {
-    /// Everything but tensor contents, for [`DramBuffers::put_snapshot`].
+    /// Everything but tensor contents, for [`DramBuffers::read_snapshot`].
     pub state: Vec<u8>,
     /// The tensors' bytes and the traces'.
     pub contents: Vec<u8>,
@@ -1928,11 +1934,13 @@ impl DramBuffers {
 
     /// What was made since the state was `start`: the session's (`Session::take_snapshot`), and the
     /// buffers and traces by number. Refused where a buffer of `start` is gone: whoever held it then holds
-    /// it in the next process.
+    /// it in the next process. `meshed`: the traces that exchange with the other card, whose snapshot is
+    /// taken with this one.
     pub fn take_snapshot<T: tt_device::Transport>(
         &self,
         s: &mut Session<T>,
         start: &[u8],
+        meshed: &[tt_kernels::trace::TraceId],
     ) -> Result<EngineSnapshot, TtError> {
         let mut r = Reader(start);
         let whole = || TtError::Device("a snapshot's start that is not whole".into());
@@ -1952,7 +1960,7 @@ impl DramBuffers {
                 "a buffer made before the build was freed or replaced during it".into(),
             ));
         }
-        let taken = s.take_snapshot(session)?;
+        let taken = s.take_snapshot_beside(session, meshed)?;
         let mut w = Writer::default();
         w.bytes(&taken.state);
         self.write_tables(&mut w)?;
@@ -1971,15 +1979,16 @@ impl DramBuffers {
     }
 
     /// Be the engine a snapshot was taken of, its build begun at `start` (`Session::put_snapshot`): each
-    /// buffer and trace has its number there. Refused, and nothing changed, where the state here is not
-    /// `start`.
-    pub fn put_snapshot<T: tt_device::Transport>(
-        &mut self,
+    /// buffer and trace has its number there. Read here, and refused where the state here is not `start`;
+    /// [`DramBuffers::put_read`] then changes the engine. `bytes`, `meshed`: `Session::read_snapshot`'s.
+    pub fn read_snapshot<T: tt_device::Transport>(
+        &self,
         s: &mut Session<T>,
         start: &[u8],
         state: &[u8],
-        contents: &[u8],
-    ) -> Result<(), TtError> {
+        bytes: usize,
+        meshed: &[tt_kernels::trace::TraceId],
+    ) -> Result<ReadEngine, TtError> {
         if self.snapshot_state(s)? != start {
             return Err(TtError::Device(
                 "what is on the card is not what was there when the snapshot was made".into(),
@@ -1992,7 +2001,19 @@ impl DramBuffers {
         let after = r.bytes().ok_or_else(whole)?;
         let tables = Tables::read(&mut r, &of).filter(|_| r.0.is_empty());
         let tables = tables.ok_or_else(whole)?;
-        s.put_snapshot(session, &self.held(), after, contents)?;
+        let session = s.read_snapshot(session, &self.held(), after, bytes, meshed)?;
+        Ok(ReadEngine { session, tables })
+    }
+
+    /// Be the engine `read` was read of, with the snapshot's `contents`.
+    pub fn put_read<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        read: ReadEngine,
+        contents: &[u8],
+    ) -> Result<(), TtError> {
+        let ReadEngine { session, tables } = read;
+        s.put_read(session, contents)?;
         self.next = tables.next;
         self.live = tables.live;
         self.bf16 = tables.bf16;
@@ -8744,11 +8765,12 @@ where
     }
     fn take_snapshot(&mut self, start: &[u8]) -> Result<EngineSnapshot, TtError> {
         let bufs = self.buffers.as_ref().ok_or_else(unsupported)?;
-        bufs.take_snapshot(&mut *self.session, start)
+        bufs.take_snapshot(&mut *self.session, start, &[])
     }
     fn put_snapshot(&mut self, start: &[u8], state: &[u8], contents: &[u8]) -> Result<(), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.put_snapshot(&mut *self.session, start, state, contents)
+        let read = bufs.read_snapshot(&mut *self.session, start, state, contents.len(), &[])?;
+        bufs.put_read(&mut *self.session, read, contents)
     }
     fn clear_scattered_programs(&mut self) -> Result<bool, TtError> {
         Ok(self.session.clear_scattered_programs()?)

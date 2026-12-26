@@ -223,9 +223,20 @@ clock, so a cold start on a busy host is slower and settles ties differently.
 
 ### Trace snapshots
 
-With `TT_TRACE_SNAPSHOTS=1` a layer pipeline's build (`TracedPipeline`) is kept on disk, a file a card, and the next
-process puts it back in place of warming up and capturing. It still loads the weights. A model takes part by naming what
-it is and what it was loaded from (`FixedShapeDecoder::snapshot_identity`; Qwen4 does).
+With `TT_TRACE_SNAPSHOTS=1` a generator's build is kept on disk, and the next process puts it back in place of warming up
+and capturing. It still loads the weights. Every traced generator does it:
+
+| Generator | Kept as |
+|---|---|
+| One card (`TracedGenerator`) | one file |
+| Layer pipeline (`TracedPipeline`) | a file a card: the cards' traces do not wait for each other |
+| Tensor parallel by pair traces (Glimmer's `Traced`) | one file for both cards, with what each card's Ethernet tiles send; both halves are put back or neither is |
+
+The tensor-parallel device (`burn_tt::tp`, one Burn device on two cards) keeps none and says so.
+
+A model says what it is and what it was loaded from (`FixedShapeDecoder::snapshot_identity`, which has no default). All that
+its traces follow from must be in there, except its code and its weights' places, which are compared anyway. A model of
+random weights answers `None` and is built each time.
 
 A stored trace names its operands, programs and stream by address, so a snapshot is of the build, not of a trace:
 
@@ -243,7 +254,7 @@ one. So the first start after any rebuild of the program is a full build. A dama
 What it does not check: weights whose files kept their size and time but not their contents, beyond the three tiles a
 buffer.
 
-What cannot be kept is said, and that build is only not kept: traces that exchange with the other card or move host
+What cannot be kept is said, and that build is only not kept: half of a pair whose traces exchange, traces that move host
 memory, weights held as two halves, a buffer of before the build that was freed during it, and the profile mode.
 
 A start that keeps its build holds the file's bytes in host memory until they are written. The file is written in the
@@ -294,7 +305,7 @@ All variables: [configuration](configuration.md). For traces:
 | `step391_segmented_streams`, `step430_loop_record`, `step307_trace_store_dma` | pieces, `LOOP`, the DMA store |
 | `step176_barrier_participants`, `step235_barrier_pruning` | barriers |
 | `step219_residency_decode`, `step245_measured_block` | plans and choices, kept ones included |
-| `step471_trace_snapshot`, `step388_layer_pipeline` | a build put back in another process, and refused where anything differs |
+| `step471_trace_snapshot`, `step388_layer_pipeline`, `step474_pair_snapshot` | a build put back in another process, and refused where anything differs: a session's, one card's and a pipeline's, a pair's |
 | `step448_shared_scratch` | working GDDR shared between traces |
 | `step471_copies_in_one_op` | states kept and put back in one op |
 | `step421_traced_bf16_outputs` | BF16 outputs |

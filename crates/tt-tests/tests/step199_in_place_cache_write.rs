@@ -423,6 +423,10 @@ struct InLayout<'a> {
 impl FixedShapeDecoder<TtBackend> for InLayout<'_> {
     type Cache = LlamaCache<TtBackend>;
 
+    fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity> {
+        None
+    }
+
     fn new_cache(&self, max_len: usize, device: &TtDevice) -> LlamaCache<TtBackend> {
         self.model
             .fixed_cache_in(max_len, self.layout, burn::tensor::DType::F32, device)

@@ -25,7 +25,7 @@
 use std::time::{Duration, Instant};
 
 use burn::tensor::backend::Backend;
-use burn::tensor::{DType, Int, Tensor, TensorData, TensorPrimitive};
+use burn::tensor::{DType, Int, Tensor, TensorData, TensorMetadata, TensorPrimitive};
 use burn_tt::{
     InputPayload, OutputPayload, SharedStateTraces, Tt, TtBackend, TtDevice, TtError, TtTensor,
 };
@@ -881,9 +881,7 @@ pub trait FixedShapeDecoder<B: Backend>: Sync {
     /// What the model's trace snapshots are of (`burn_tt::snapshot`): its name and setup, and the files it
     /// was loaded from. Everything about it that its traces follow from, but its code and its weights' places
     /// on the card, must be in one of the two. `None`: it keeps none, and is built each time.
-    fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity> {
-        None
-    }
+    fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity>;
 
     /// An empty cache of `max_len` positions, in the model's dtype.
     fn new_cache(&self, max_len: usize, device: &B::Device) -> Self::Cache;
@@ -2045,6 +2043,46 @@ pub(crate) fn logits(out: Vec<OutputPayload>) -> Result<Vec<f32>, GenerateError>
     }
 }
 
+/// Where the build called `build` of `model` begins on `device`, every weight there: `None` where `model` keeps
+/// no snapshot, or none are made ([`burn_tt::snapshot`]).
+pub(crate) fn snapshot_point<B: TracedBackend, M: FixedShapeDecoder<B>>(
+    model: &M,
+    build: &str,
+    device: &TtDevice,
+) -> Result<Option<burn_tt::snapshot::Point>, GenerateError> {
+    let Some(of) = (model.snapshot_identity()).filter(|_| burn_tt::snapshot::enabled()) else {
+        return Ok(None);
+    };
+    B::sync(device).map_err(|e| GenerateError::Refused(format!("the weights: {e:?}")))?;
+    Ok(burn_tt::snapshot::Point::here(&[*device], &of, build))
+}
+
+/// A cache of `model` over the state a snapshot gave back, that state, and the kept boundaries' copies: taken
+/// from the front of `tensors`, the state then [`Kept::tensors`]. `None` where they are not a cache's.
+#[allow(clippy::type_complexity)]
+pub(crate) fn cache_over<B: TracedBackend, M: FixedShapeDecoder<B>>(
+    model: &M,
+    max_len: usize,
+    tensors: &mut impl Iterator<Item = TtTensor>,
+    device: &TtDevice,
+) -> Option<(M::Cache, Vec<TtTensor>, Kept)> {
+    // For what a cache is besides its state; the state it made is dropped.
+    let mut cache = model.new_cache(max_len, device);
+    let shape = |t: &Tensor<B, 4>| (t.dims().to_vec(), t.dtype());
+    let made: Vec<_> = cache.state().iter().map(shape).collect();
+    let state: Vec<TtTensor> = tensors.by_ref().take(made.len()).collect();
+    let alike = |(t, made): (&TtTensor, &(Vec<usize>, DType))| {
+        t.shape().to_vec() == made.0 && t.dtype() == made.1
+    };
+    if state.len() != made.len() || !state.iter().zip(&made).all(alike) {
+        return None;
+    }
+    let of = |t: &TtTensor| Tensor::new(TensorPrimitive::Float(B::from_native(t.clone())));
+    cache.set_state(state.iter().map(of).collect());
+    let kept = Kept::over(&cache, tensors)?;
+    Some((cache, state, kept))
+}
+
 /// A decoder's step and its prefill chunks, captured once as traces over one cache on the card,
 /// then replayed for any prompt and any number of tokens: see the module documentation.
 ///
@@ -2244,11 +2282,110 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         private: bool,
         sampler: Sampler,
     ) -> Result<Self, GenerateError> {
-        let build = || Self::build_under(model, shapes, device, private, sampler);
+        let build = || {
+            let (built, point) = Self::build_under(model, shapes, device, private, sampler)?;
+            // Once what the build made in passing is gone from the card.
+            if let Some(point) = point {
+                B::sync(device)
+                    .map_err(|e| GenerateError::Refused(format!("the traces' build: {e:?}")))?;
+                built.keep(point);
+            }
+            Ok(built)
+        };
         match model.numerics() {
             Some(numerics) => burn_tt::with_numerics(numerics, build),
             None => build(),
         }
+    }
+
+    /// The traces a build of `shapes` makes, over one cache.
+    fn keys(model: &M, shapes: &Shapes) -> Vec<Key> {
+        let steps = shapes.steps.iter();
+        let held = model.held_rows() > 0;
+        let rounds = steps.clone().filter(|_| held).map(|&l| Key::Round(l));
+        let past = model.catch_up_past(shapes.max_len);
+        (steps.map(|&l| Key::Step(l)))
+            .chain(rounds)
+            .chain(held.then_some(Key::Settle))
+            .chain(model.has_fresh_state().then_some(Key::Fresh))
+            .chain(
+                shapes
+                    .chunk_keys()
+                    .into_iter()
+                    .map(|(c, len)| Key::Chunk { c, len }),
+            )
+            .chain(past.is_some().then_some(Key::CatchUp))
+            .collect()
+    }
+
+    /// Keep what was just built for the next process ([`Self::put_back`]).
+    fn keep(&self, point: burn_tt::snapshot::Point) {
+        let set = &self.sets[0];
+        let mut tensors = set.state().to_vec();
+        tensors.extend(self.kept.borrow().tensors().cloned());
+        let traces = set.traces().map(|(key, t)| (format!("{key:?}"), t.into()));
+        point.save(&tensors, &traces.collect::<Vec<_>>());
+    }
+
+    /// The build [`Self::keep`] kept where `point` is, if there is one of `shapes`: all its chunk sizes, or
+    /// those the card took of them ([`Self::capture_chunks`]).
+    fn put_back(
+        model: &'m M,
+        point: &burn_tt::snapshot::Point,
+        shapes: &Shapes,
+        device: &TtDevice,
+        sampler: &Sampler,
+        numerics: burn_tt::Numerics,
+    ) -> Result<Option<Self>, GenerateError> {
+        let fewer = |n: usize| Shapes {
+            chunks: shapes.chunks[..n].to_vec(),
+            ..shapes.clone()
+        };
+        let of: Vec<(Shapes, Vec<Key>)> = (1..=shapes.chunks.len())
+            .rev()
+            .map(fewer)
+            .map(|s| (s.clone(), Self::keys(model, &s)))
+            .collect();
+        let named = |keys: &Vec<Key>| keys.iter().map(|key| format!("{key:?}")).collect();
+        let sets: Vec<Vec<String>> = of.iter().map(|(_, keys)| named(keys)).collect();
+        let Some(mut kept) = point.restore(&sets) else {
+            return Ok(None);
+        };
+        let which = (sets.iter()).position(|s| {
+            s.len() == kept.traces.len() && s.iter().all(|n| kept.traces.contains_key(n))
+        });
+        let (shapes, keys) = &of[which.expect("restored as one of them")];
+        let mut tensors = kept.tensors.into_iter();
+        let Some((cache, state, own)) =
+            cache_over::<B, M>(model, shapes.max_len, &mut tensors, device)
+        else {
+            return Ok(None);
+        };
+        if tensors.next().is_some() {
+            return Ok(None);
+        }
+        let traces = keys.iter().map(|&key| {
+            let trace = kept.traces.remove(&format!("{key:?}"));
+            (key, trace.expect("restored by these names"))
+        });
+        let set = SharedStateTraces::new(state)?.with_traces(traces.collect::<Vec<_>>())?;
+        let past = model.catch_up_past(shapes.max_len);
+        Ok(Some(Self {
+            model,
+            shapes: shapes.clone(),
+            caches: vec![cache],
+            sets: vec![set],
+            prefill: 0,
+            sampler: *sampler,
+            numerics,
+            choices: SampledChoices::new(),
+            history: Default::default(),
+            catch_up: vec![std::cell::RefCell::new(CatchUp::new(past))],
+            pending: Default::default(),
+            chose: Default::default(),
+            kept: std::cell::RefCell::new(own),
+            saved: Default::default(),
+        }))
     }
 
     fn build_under(
@@ -2257,12 +2394,22 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         device: &TtDevice,
         private: bool,
         sampler: Sampler,
-    ) -> Result<Self, GenerateError> {
+    ) -> Result<(Self, Option<burn_tt::snapshot::Point>), GenerateError> {
         use burn_tt::startup::{span, Stage};
         let _build = span(Stage::Build);
         let numerics = burn_tt::numerics(*device)?;
         let mut shapes = shapes.rounded(|l| model.length_block(l)).checked()?;
         let max_len = shapes.max_len;
+        let point = match private {
+            true => None,
+            false => snapshot_point::<B, M>(model, &format!("a card's, {shapes:?}"), device)?,
+        };
+        if let Some(point) = &point {
+            let back = Self::put_back(model, point, &shapes, device, &sampler, numerics)?;
+            if let Some(back) = back {
+                return Ok((back, None));
+            }
+        }
         let mut caches = vec![model.new_cache(max_len, device)];
         if private {
             caches.push(model.new_cache(max_len, device));
@@ -2437,7 +2584,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             .iter()
             .map(|_| std::cell::RefCell::new(CatchUp::new(past)))
             .collect();
-        Ok(Self {
+        let built = Self {
             model,
             shapes,
             caches,
@@ -2452,7 +2599,8 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             chose: Default::default(),
             kept: std::cell::RefCell::new(kept),
             saved: Default::default(),
-        })
+        };
+        Ok((built, point))
     }
 
     /// Capture a round ([`Self::round`]) at each length the steps attend to, and [`Key::Settle`].

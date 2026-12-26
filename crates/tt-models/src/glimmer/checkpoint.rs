@@ -31,6 +31,8 @@ impl Entry {
 pub struct Checkpoint {
     maps: Arc<Vec<memmap2::Mmap>>,
     entries: HashMap<String, Entry>,
+    /// [`Weights::files`].
+    files: String,
 }
 
 impl Checkpoint {
@@ -111,8 +113,12 @@ impl Checkpoint {
             }
         }
         if problems.is_empty() {
-            let maps = Arc::new(maps);
-            Ok(Self { maps, entries })
+            let paths: Vec<_> = files.iter().map(|p| p.as_ref().to_path_buf()).collect();
+            Ok(Self {
+                maps: Arc::new(maps),
+                entries,
+                files: burn_tt::snapshot::files(&paths).unwrap_or_default(),
+            })
         } else {
             Err(LoadError::Mismatch(problems))
         }
@@ -178,6 +184,10 @@ impl RowSource for Joined {
 }
 
 impl Weights for Checkpoint {
+    fn files(&self) -> String {
+        self.files.clone()
+    }
+
     fn joined(&self, parts: &[(&str, Range<usize>)], inputs: Range<usize>) -> Arc<dyn RowSource> {
         let part = |(name, outputs): &(&str, Range<usize>)| Part {
             entry: self.entries[*name].clone(),
@@ -232,6 +242,7 @@ mod tests {
         });
         let checkpoint = Checkpoint {
             maps: Arc::new(vec![map]),
+            files: String::new(),
             entries: entries.into_iter().collect(),
         };
         let value = |t: usize, i: usize| f32::from_bits((word(t, i) as u32) << 16);

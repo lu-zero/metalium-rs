@@ -402,6 +402,10 @@ impl<B: Backend> FixedShapeCache<B> for GptCache<B> {
 impl<B: Backend> FixedShapeDecoder<B> for Gpt<B> {
     type Cache = GptCache<B>;
 
+    fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity> {
+        None
+    }
+
     fn new_cache(&self, max_len: usize, device: &B::Device) -> GptCache<B> {
         assert!(
             max_len <= GPT_POSITIONS,

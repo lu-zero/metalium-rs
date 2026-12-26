@@ -29,6 +29,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use burn_backend::{DType, TensorMetadata};
 use tt_device::Transport as Bus;
+use tt_kernels::codec::{Reader, Writer};
 use tt_kernels::link::Link;
 use tt_kernels::mesh::{Mesh, MeshTrace};
 use tt_kernels::session::Session;
@@ -114,6 +115,38 @@ pub trait PairOps {
     ) -> Result<PairRun, TtError>;
     /// Release a trace.
     fn release(&mut self, trace: u64);
+    /// [`crate::server::Engine::snapshot_state`] of both cards, and how they are joined.
+    fn snapshot_state(&mut self) -> Result<Vec<u8>, TtError>;
+    /// What was made on both cards since they were `start`.
+    fn take_snapshot(&mut self, start: &[u8]) -> Result<PairSnapshot, TtError>;
+    /// Be the pair a snapshot was taken of, its build begun at `start`: each card's `state` and `contents`,
+    /// and the pair's `traces`. Refused, and neither card changed, where one of them is not as it was.
+    fn put_snapshot(
+        &mut self,
+        start: &[u8],
+        state: [&[u8]; 2],
+        traces: &[u8],
+        contents: [&[u8]; 2],
+    ) -> Result<(), TtError>;
+}
+
+/// What a build added to a pair ([`PairOps::take_snapshot`]).
+pub struct PairSnapshot {
+    pub cards: [crate::server::EngineSnapshot; 2],
+    /// The traces of both cards, by number, with their exchanges.
+    pub traces: Vec<u8>,
+}
+
+/// `f` on the pair of `devices`, card 1's queue drained first.
+pub(crate) fn on_pair<R: Send + 'static>(
+    devices: [TtDevice; 2],
+    f: impl FnOnce(&mut dyn PairOps) -> Result<R, TtError> + Send + 'static,
+) -> Result<R, TtError> {
+    server::try_run(devices[1], |_, _| ())?;
+    server::try_run(devices[0], move |e, _| {
+        f(e.mesh_pair()
+            .ok_or_else(|| TtError::Device("not a mesh card".into()))?)
+    })?
 }
 
 /// What one card replays in a slot ([`PairOps::run_slot`]): its engine's trace number, the
@@ -516,6 +549,99 @@ impl<T: Bus + Send> PairOps for MeshCard<T> {
             let _ = pair.mesh.release(t);
         }
     }
+
+    fn snapshot_state(&mut self) -> Result<Vec<u8>, TtError> {
+        let both = self.both();
+        let pair = &mut *both.pair;
+        pair.mesh.sync().map_err(mesh_err)?;
+        let mut w = Writer::default();
+        w.text(&pair.mesh.joined());
+        for c in 0..2 {
+            let b = pair.buffers(c)?;
+            w.bytes(&b.snapshot_state(pair.mesh.card(c))?);
+        }
+        Ok(w.0)
+    }
+
+    fn take_snapshot(&mut self, start: &[u8]) -> Result<PairSnapshot, TtError> {
+        let both = self.both();
+        let pair = &mut *both.pair;
+        pair.mesh.sync().map_err(mesh_err)?;
+        let start = pair_start(start, &pair.mesh.joined())?;
+        let mut numbers: Vec<u64> = pair.traces.keys().copied().collect();
+        numbers.sort_unstable();
+        let mut w = Writer::default();
+        w.len(numbers.len());
+        for n in &numbers {
+            w.u64(*n);
+            let written = pair.mesh.write_trace(&pair.traces[n], &mut w);
+            written.map_err(mesh_err)?;
+        }
+        let of = |c: usize| pair.traces.values().map(move |t| t.traces()[c]);
+        let meshed = [0, 1].map(|c| of(c).collect::<Vec<_>>());
+        let buffers = Buffers(pair.buffers);
+        let [a, b] = pair.mesh.each_card(|c, s| {
+            // SAFETY: card `c`'s buffers only, while the pair's thread waits in `each_card`.
+            let b = unsafe { buffers.card(c) }?;
+            b.take_snapshot(s, start[c], &meshed[c])
+        });
+        Ok(PairSnapshot {
+            cards: [a?, b?],
+            traces: w.0,
+        })
+    }
+
+    fn put_snapshot(
+        &mut self,
+        start: &[u8],
+        state: [&[u8]; 2],
+        traces: &[u8],
+        contents: [&[u8]; 2],
+    ) -> Result<(), TtError> {
+        let both = self.both();
+        let pair = &mut *both.pair;
+        pair.mesh.sync().map_err(mesh_err)?;
+        let start = pair_start(start, &pair.mesh.joined())?;
+        let whole = || TtError::Device("a pair's snapshot that is not whole".into());
+        let mut r = Reader(traces);
+        let mut read = Vec::new();
+        for _ in 0..r.size().ok_or_else(whole)? {
+            let n = r.u64().ok_or_else(whole)?;
+            let t = pair.mesh.read_trace(&mut r).map_err(mesh_err)?;
+            read.push((n, t.ok_or_else(whole)?));
+        }
+        let mut ready = Vec::new();
+        for c in 0..2 {
+            let meshed: Vec<_> = read.iter().map(|(_, t)| t.traces()[c]).collect();
+            let (b, s) = (pair.buffers(c)?, pair.mesh.card(c));
+            let bytes = contents[c].len();
+            let card = b.read_snapshot(s, start[c], state[c], bytes, &meshed)?;
+            ready.push(Mutex::new(Some(card)));
+        }
+        let buffers = Buffers(pair.buffers);
+        let [a, b] = pair.mesh.each_card(|c, s| {
+            // SAFETY: as above.
+            let b = unsafe { buffers.card(c) }?;
+            let read = ready[c].lock().unwrap_or_else(|p| p.into_inner()).take();
+            b.put_read(s, read.expect("read above, taken once"), contents[c])
+        });
+        a.and(b)?;
+        pair.next = read.iter().map(|t| t.0).max().unwrap_or(0).max(pair.next);
+        pair.traces.extend(read);
+        Ok(())
+    }
+}
+
+/// Each card's part of what [`PairOps::snapshot_state`] gave, of a pair joined as `joined` says.
+fn pair_start<'a>(start: &'a [u8], joined: &str) -> Result<[&'a [u8]; 2], TtError> {
+    let mut r = Reader(start);
+    if r.text() != Some(joined) {
+        return Err(TtError::Device(
+            "a snapshot of cards joined by other links".into(),
+        ));
+    }
+    let cards = r.bytes().zip(r.bytes()).map(|(a, b)| [a, b]);
+    cards.ok_or_else(|| TtError::Device("a pair's start that is not whole".into()))
 }
 
 /// How each card of a pair computes: [`CardEngine`]'s fields.
@@ -1020,9 +1146,18 @@ pub struct PairTrace {
     id: u64,
     inputs: [Vec<BufferId>; 2],
     outputs: [Vec<(BufferId, OutputKind)>; 2],
+    in_tensors: [Vec<TtTensor>; 2],
     out_tensors: [Vec<TtTensor>; 2],
     _held: Vec<TtTensor>,
+    /// Of a trace put back from a snapshot: every buffer its build made (`crate::snapshot`).
+    _made: Option<Made>,
 }
+
+/// Every buffer a build made.
+pub(crate) type Made = Arc<Vec<Arc<crate::tensor::Buffer>>>;
+
+/// A card's half of a [`PairTrace`]: its inputs, and its outputs with how each is read.
+pub(crate) type PairPart<T> = (Vec<T>, Vec<(OutputKind, T)>);
 
 /// Each tensor's engine buffer number on its own card, in order.
 fn engine_ids(device: TtDevice, ts: &[TtTensor]) -> Result<Vec<BufferId>, TtError> {
@@ -1215,7 +1350,6 @@ impl PairTrace {
                     .collect::<Result<Vec<_>, _>>()
             })??;
         }
-        held.extend(inputs.iter().flat_map(|i| i.iter().cloned()));
         let out_tensors = outs.clone();
         held.extend(outs.into_iter().flatten());
         Ok(Some((
@@ -1224,11 +1358,53 @@ impl PairTrace {
                 id,
                 inputs: in_ids,
                 outputs: out_ids,
+                in_tensors: inputs.map(<[_]>::to_vec),
                 out_tensors,
                 _held: held,
+                _made: None,
             },
             first,
         )))
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Its parts, for a snapshot (`crate::snapshot`).
+    pub(crate) fn parts(&self) -> [PairPart<&TtTensor>; 2] {
+        [0, 1].map(|c| {
+            let kinds = self.outputs[c].iter().map(|o| o.1);
+            let outputs = kinds.zip(&self.out_tensors[c]).collect();
+            (self.in_tensors[c].iter().collect(), outputs)
+        })
+    }
+
+    /// The trace [`Self::parts`] was of, put back on `devices` as number `id`.
+    pub(crate) fn from_parts(
+        devices: [TtDevice; 2],
+        id: u64,
+        parts: [PairPart<TtTensor>; 2],
+        made: Made,
+    ) -> Result<Self, TtError> {
+        let mut trace = PairTrace {
+            devices,
+            id,
+            inputs: Default::default(),
+            outputs: Default::default(),
+            in_tensors: Default::default(),
+            out_tensors: Default::default(),
+            _held: Vec::new(),
+            _made: Some(made),
+        };
+        for (c, (inputs, outputs)) in parts.into_iter().enumerate() {
+            let (kinds, outputs): (Vec<_>, Vec<_>) = outputs.into_iter().unzip();
+            trace.inputs[c] = engine_ids(devices[c], &inputs)?;
+            let ids = engine_ids(devices[c], &outputs)?;
+            trace.outputs[c] = ids.into_iter().zip(kinds).collect();
+            (trace.in_tensors[c], trace.out_tensors[c]) = (inputs, outputs);
+        }
+        Ok(trace)
     }
 
     /// Output `i` of card `c` as the buffer the trace writes, holding what the last replay left
@@ -1347,6 +1523,28 @@ impl<K: Ord + Copy + std::fmt::Debug> PairStateTraces<K> {
         &self.state
     }
 
+    /// The steps `traces`, put back from a snapshot (`crate::snapshot`) with the state they were
+    /// captured over.
+    pub fn with_traces(
+        mut self,
+        traces: impl IntoIterator<Item = (K, PairTrace)>,
+    ) -> Result<Self, TtError> {
+        for (key, trace) in traces {
+            if trace.devices != self.devices {
+                return Err(TtError::Device(format!(
+                    "the trace of {key:?} is on other devices than its state"
+                )));
+            }
+            self.traces.insert(key, trace);
+        }
+        Ok(self)
+    }
+
+    /// Every step captured and its trace, in the order of their keys.
+    pub fn traces(&self) -> impl Iterator<Item = (&K, &PairTrace)> {
+        self.traces.iter()
+    }
+
     /// Keep these steps' residency plans for later processes, each card its own
     /// (`crate::SharedStateTraces::set_plan_name`).
     pub fn set_plan_name(&mut self, name: impl Into<String>) {
@@ -1449,11 +1647,7 @@ impl<K: Ord + Copy + std::fmt::Debug> PairStateTraces<K> {
         &self,
         f: impl FnOnce(&mut dyn PairOps) -> Result<R, TtError> + Send + 'static,
     ) -> Result<R, TtError> {
-        server::try_run(self.devices[1], |_, _| ())?;
-        server::try_run(self.devices[0], move |e, _| {
-            f(e.mesh_pair()
-                .ok_or_else(|| TtError::Device("not a mesh card".into()))?)
-        })?
+        on_pair(self.devices, f)
     }
 
     #[allow(clippy::type_complexity)]
