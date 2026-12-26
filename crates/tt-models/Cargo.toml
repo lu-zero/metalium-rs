@@ -1,6 +1,6 @@
 [package]
 name = "tt-models"
-description = "Pretrained models (ResNet-18, ViT-Tiny, SmolLM2, Qwen3.5, Gemma 4, MOSS-Image, Inkling, Qwen4, Muse Glimmer) run on burn-tt and checked against burn-flex: the model ladder"
+description = "Pretrained models (ResNet-18, ViT-Tiny, SmolLM2, Qwen3.5, Gemma 4, MOSS-Image, Inkling, Qwen4, Muse Glimmer, NemoChonk) run on burn-tt and checked against burn-flex: the model ladder"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -38,7 +38,8 @@ memmap2 = "0.9"
 libc.workspace = true
 safetensors = "0.7"
 rayon = "1.12"
-# The transcripts `glimmer-acceptance` reads.
+# `serde`/`serde_json`: the transcripts `glimmer-acceptance` reads, and `nemochonk`'s
+# `params.json` and consolidated index.
 serde = { workspace = true, features = ["std"] }
 serde_json = "1"
 

@@ -19,6 +19,7 @@ pub mod llama;
 pub mod load;
 pub mod moe;
 pub mod moss_image;
+pub mod nemochonk;
 pub mod pipeline;
 pub mod prefix_store;
 pub mod prompt_sets;
