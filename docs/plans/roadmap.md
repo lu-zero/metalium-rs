@@ -138,8 +138,8 @@ wait for room, dense `A` multicast from spare units, and smaller items. Also ope
 - [ ] Whether two cards building at once disturb each other's measured blocks: in the one cold start timed, two one-row
   products (`[1, 64, 64]`, 4 and 12 rows) kept the unshared product by 1% and 2.5%, where 33 of 34 earlier choices are
   the block. One more cold start each way, on a quiet host.
-- [ ] **Trace snapshots** ([guide](../guide/traced-execution.md#trace-snapshots)): on by default, and for generators other
-  than `TracedPipeline`.
+- [ ] **Trace snapshots** ([guide](../guide/traced-execution.md#trace-snapshots)): on by default, once served
+  models have started from them for a while.
 - [ ] Programs that do not have to be put back when traces alternate (~1.25 ms a MB).
 - [ ] Traces evicted from GDDR and stored again on demand, only if GDDR binds.
 - [ ] Traces captured automatically for a repeated graph under `Tt`.
@@ -223,7 +223,7 @@ The plan, with ordered phases and acceptance gates, is [training.md](training.md
 - [ ] A check of the ARC firmware's version; upstream errata reconciled (tt-metal#16439).
 - [ ] The pinned ISA documentation brought up to date (`PINS.toml`).
 - [ ] 8- and 16-bit integer dtypes (each of Burn's integer operations wrapped to its width): only with a consumer. FP8
-  (E4M3) weight storage, if a five-bit-exponent product pays. For either, first `step473_eight_bit_formats` on a card.
+  (E4M3) weight storage, if a five-bit-exponent product pays.
 - [ ] Burn's portable quantization: only with a consumer.
 - [ ] If a bit-exact gate fails once and passes on a rerun, suspect Blackhole's di/dt non-determinism before the code,
   and record it in the operating notes.
