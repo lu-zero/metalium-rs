@@ -128,7 +128,9 @@ past the edge.
 
 | Region | From | Size | Holds |
 |---|--:|--:|---|
-| Firmware images | `0x0_0000` | 80 KiB | B from 0 (its reset address is hardwired), the three roles, NC's jump stub |
+| B's reset vector | `0x0_0000` | 16 B | A jump to B's image (its reset address is hardwired) |
+| The ARC's counter | `0x0_0010` | 16 B | Nothing of ours: the ARC firmware writes a word here at any time |
+| Firmware images | `0x0_0020` | 80 KiB | B, the three roles, NC's jump stub |
 | Mover | `0x1_3F00` | 24 KiB | B's list ring, transpose scratch, trace chunks |
 | NC image | `0x1_A000` | 24 KiB | The writer |
 | `DATA` | `0x2_0000` | 896 KiB | Every kernel's operands, results and circular buffers |

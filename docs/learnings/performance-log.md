@@ -17,6 +17,8 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
 | [Two servers' starts from saved traces, weights packed by the strip](#two-servers-starts-from-saved-traces-weights-packed-by-the-strip-2026-12-26-cards-0-and-1) | 2026-12-26 | Qwen4 at 131,072 positions ready in 45 s, Muse Glimmer at 263,040 in 43 s; from empty caches 559 and 803 s |
+| [The wait before a base address, and the instruction prefetchers: both killed](#the-wait-before-a-base-address-and-the-instruction-prefetchers-both-killed-2026-12-26-card-0) | 2026-12-26 | under 1% in a Glimmer and a Qwen4 chunk of four layers; the waits are not needed for the right bits |
+| [Four hazards from the instruction set's documentation](#four-hazards-from-the-instruction-sets-documentation-2026-12-25-card-0) | 2026-12-25 | no speed lost in a Glimmer chunk and step or a Qwen4 step of four layers; scopes left on the flag stack make a remainder wrong |
 | [Qwen4-35B-A3B: a server's start from saved traces](#qwen4-35b-a3b-a-servers-start-from-saved-traces-2026-12-26-cards-0-and-1) | 2026-12-26 | `TT_TRACE_SNAPSHOTS=1`, 131,072 positions: ready in 90 s, not 241; the traces in 7.7 s, not 147.6; the same replies |
 | [A sequence's running state kept by one copy op](#a-sequences-running-state-kept-by-one-copy-op-2026-12-25-cards-0-and-1) | 2026-12-25 | 30 tensors copied in 0.7 ms, not 9.9; Qwen4's 8,192-token prefill with the guessing layer 3,270.7 -> 3,215.6 ms |
 | [A refused capture moves no programs on units that had room](#a-refused-capture-moves-no-programs-on-units-that-had-room-2026-12-25-cards-0-and-1) | 2026-12-25 | Qwen4 at 131,072 positions with the server's block choices: a greedy token 58.31 -> 48.76 ms, a round 127.6 -> 104.6 |
@@ -380,6 +382,82 @@ sessions' wrapped builds were paused.
 - No start of Glimmer with cached choices and no saved traces was timed.
 - Gates: `step306_packed_upload` (5, `1798264539`), `step473_eight_bit_formats` (2, `1798264545`; its first run on a card),
   `step388_layer_pipeline`'s one-card build put back (`1798264547`), `step474_pair_snapshot` (`1798264556`).
+
+## The wait before a base address, and the instruction prefetchers: both killed (2026-12-26, card 0)
+
+Performance contract, four layers, medians, one run an arm, ms. "Glimmer" is its half model at 8,192 positions with chunks
+of 960 rows. Kill line 1%.
+
+**1. No wait for a unit to finish before its next base address.** With each GPR settled, the waits before the `WRCFG` of a
+product's, a weight stream's and a bounded attention's next base were left out (those before a reload stayed).
+
+| | as is | no unpacker wait | no packer wait | neither |
+|---|--:|--:|--:|--:|
+| Glimmer, chunk | 26.811, 26.822 | 26.911 | 26.791 | 26.876 |
+| Glimmer, step | 6.565, 6.606 | 6.547 | 6.614 | 6.585 |
+| Qwen4, prefill of 1,024 tokens | 77.434, 74.618 | | | 75.317 |
+| Qwen4, step | 7.450, 7.542 | | | 7.443 |
+
+- Qwen4's prefill is noisy: 6 of them in the first run and the last, 20 in the second.
+- Runs: Glimmer `1798269098`, `1798269160`, `1798269113`, `1798269129`, `1798269144`; Qwen4 `1798269174`, `1798272102`,
+  `1798269359`.
+- **The bits are right without the waits.** `step246`, `step397` and `step445` pass with neither (20 of 20,
+  `1798268077`), and every product of `silicon_probe_pair_cost` was exact where checked (every 7th row by every 11th
+  column). The 2026-10-26 table below calls the arm without them "wrong results": that arm was never checked.
+- **A product alone** (1,024 rows, `B` in five formats, LoFi and HiFi2, the block fixed at `[8,4,9]`, `[4,16,4]` and
+  `[2,16,8]`; twelve runs from `1798268175`): without the unpackers' wait FP32, BF16 and BFP8 `B` move by +0.8% to
+  -1.2%. BFP4 and BFP2 gain most at `[8,4,9]` with `K` of 8,192: BFP4 LoFi 1,042 -> 924 us, BFP2 LoFi 1,143 -> 886 and
+  HiFi2 1,169 -> 1,067. The two models here hold BFP8. Without the packer's wait no format moved in the same direction
+  at every block.
+
+**2. The instruction prefetchers.** `InstructionCache.md` documents their fields; a session leaves them all at 0
+(`1798271933`). They were enabled in the thread reset, each core limited to the L1 its code lies in.
+
+| | off | all, 4 lines | all, 2 | all, 7 | B | NC | T0 | T1 | T2 |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| Glimmer, chunk | 26.948, 26.882 | 27.001 | 26.933 | 27.059 | 26.976 | 26.903 | 26.876 | 26.829 | 26.807 |
+| Glimmer, step | 6.575, 6.590 | 6.630 | 6.579 | 6.651 | 6.611 | 6.554 | 6.580 | 6.585 | 6.525 |
+| Qwen4, prefill of 1,024 tokens | 74.618 | 75.925 | | | 75.407 | | | | |
+| Qwen4, step | 7.542 | 7.553 | | | 7.531 | | | | |
+
+- One core alone is at 4 lines. Runs: Glimmer `1798271954` to `1798272090`; Qwen4 `1798272102`, `1798272301`,
+  `1798272506`.
+- **A plain read entry** at 448 tiles: 167.9 cycles a tile off, 167.3 with B's on, 167.9 with all (`1798271949`,
+  `1798271951`, `1798271953`).
+- **The cache curve** (`1798271932`, the same on all five cores): code that fits in 4 KiB runs at the same speed. At 6 KiB
+  a straight line goes from 5.05 cycles a cache line to 4.43-4.68 at 1 to 7 lines ahead and stays at 5.05 at 15; a jump
+  every 32 bytes goes from 10.6 cycles to 8.0-9.9.
+- With all on, `step172`, `step231` (code replaced in the program cache) and the reduced MNIST training pass
+  (`1798271938`, `1798271948`).
+
+## Four hazards from the instruction set's documentation (2026-12-25, card 0)
+
+A thread reset no longer pulses the undocumented backend reset bit 10, a stepped GPR settles before `WRCFG` everywhere,
+and the B image and our data stay clear of L1 `0x10..0x20`.
+
+**No speed lost.** Performance contract, four layers, medians of one run an arm, main (`897a065a`) against the change:
+
+| | main | the change |
+|---|--:|--:|
+| Glimmer, half model, 8,192 positions, chunk of 960 rows | 33.214 ms | 33.145 ms |
+| Glimmer, decode step | 6.543 ms | 6.554 ms |
+| Glimmer, decode step, every slot sampled | 7.686 ms | 7.625 ms |
+| Qwen4-35B-A3B, decode step | 7.592 ms | 7.450 ms |
+
+Main `1798241462`, `1798241595`; the change `1798244787`, `1798240535`. With the flag stack emptied too, Glimmer three times:
+chunk 33.107 to 33.210 ms, step 6.550 to 6.564 ms (`1798255534`, `1798255729`, `1798255806`).
+
+**What the first version missed.** Without the pulse nothing emptied the Vector Unit's flag stack.
+
+- `glimmer_half_layers` failed twice after a gate that leaves scopes open (`1798240502`, `1798246817`): `DOMAIN` in
+  `resident row select` on tiles (11..14, 10). It was not seen on main in one run (`1798241462`).
+- **Cause, by experiment:** with 14 scopes put on tile (3, 4) alone and the emptying off, it failed the same way
+  (`1798255437`); with the emptying off and none there it passed (`1798254371`); with the emptying on and 14
+  scopes put there first it passed three times of three (the runs above).
+- **What a depth does** to a remainder of 2,048 values (`1798253750`): an integer one is right up to 12, all wrong without
+  an error at 13 and 14, refused at 15; a float one is wrong only at 15.
+- The gate is `step472_vector_unit_reset`; the rule is in
+  [silicon-operating-notes.md](silicon-operating-notes.md).
 
 ## Qwen4-35B-A3B: a server's start from saved traces (2026-12-26, cards 0 and 1)
 

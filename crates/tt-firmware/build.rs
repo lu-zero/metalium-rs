@@ -87,6 +87,10 @@ fn main() {
 
 fn link(bin: &str, script: &str, mailbox: u64) {
     println!("cargo:rustc-link-arg-bin={bin}=-T{script}");
+    if script == "link_b.x" {
+        // Before `sections.x`'s: the jump at 0 is where RISCV B starts.
+        println!("cargo:rustc-link-arg-bin={bin}=--entry=_reset");
+    }
     println!("cargo:rustc-link-arg-bin={bin}=--defsym=__mailbox={mailbox:#x}");
 }
 
@@ -100,11 +104,16 @@ fn write_slot_scripts(out: &std::path::Path) {
          * B's entry point is hardwired to L1 offset 0 and it has no reset-PC\n \
          * override, so the image lives at 0 and may grow up to the first role\n \
          * slot (`tt_isa::dm::IMAGE_MAX`): past it the link fails rather than\n \
-         * clobbering T0's role image. */\n\
+         * clobbering T0's role image. The ARC firmware writes a counter at\n \
+         * `tt_isa::l1::ARC_COUNTER`, so the image starts with a jump over it. */\n\
          MEMORY\n{{\n  L1    (rwx) : ORIGIN = {:#010X}, LENGTH = {:#X}\n{LOCAL}\n}}\n\n\
-         INCLUDE sections.x\n",
+         SECTIONS\n{{\n  .reset : {{ KEEP(*(.text.reset)) }} > L1\n}}\n\n\
+         INCLUDE sections.x\n\n\
+         ASSERT(_reset == {:#X} && _start >= {:#X}, \"B's code lies in the ARC's counter\")\n",
         dm::IMAGE_BASE,
-        dm::IMAGE_MAX
+        dm::IMAGE_MAX,
+        dm::IMAGE_BASE,
+        tt_isa::l1::ARC_COUNTER.end,
     );
     std::fs::write(out.join("link_b.x"), b).expect("write link_b.x");
     for (t, base) in roles::BASE.iter().enumerate() {

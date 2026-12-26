@@ -329,27 +329,6 @@ impl<T: Transport> Device<T> {
         )
     }
 
-    /// Hold the Tensix backend in soft reset: the inverse of
-    /// [`Device::release_tensix_backend`], leaving the baby RISC-V cores alone.
-    ///
-    /// For negative controls on silicon, where the backend's state outlives the
-    /// process that set it -- so "never released it" is not the same as "held".
-    /// **Fatal on the simulator**, which accepts only the baby RISC-V bits of
-    /// `SOFT_RESET_0` (divergence row 16).
-    pub fn hold_tensix_backend<N: NocId>(
-        &mut self,
-        window: &Window,
-        tile: NocCoord<N>,
-    ) -> Result<()> {
-        let current = self.read_soft_reset(window, tile)?;
-        self.write32(
-            window,
-            tile,
-            tensix::SOFT_RESET_0,
-            current | tensix::BACKEND_RESET_MASK,
-        )
-    }
-
     /// Release `core` into a one-instruction loop, `j .`, placed at `loop_address`
     /// in L1, so that its local data RAM can be reached over the NoC.
     ///

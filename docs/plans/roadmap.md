@@ -208,9 +208,10 @@ The plan, with ordered phases and acceptance gates, is [training.md](training.md
 - [ ] Room in B's image: run `cargo xtask fw-size` before a large change. The first candidate is the `profile` stamps
   inlined into `run_record`. Cold op families could load as validated L1 code.
 - [ ] Barrier pruning checked against declared tensors: the L1 half. The GDDR half is in `step283_l2_graph`.
-- [ ] `matmul::gpr_step` has no `gpr_settled` before its `WRCFG`s: show that it is safe, or add the wait.
-- [ ] What goes wrong when `UnpackToDst` fills the free half of `Dst` beside running `MVMUL`s. A cause would allow
-  overlapped reloads.
+- [ ] Units of one op whose multicasts meet on NoC #1 (`sandwich::linked` over several tile rows; opt-in,
+  `TT_OPERAND_REUSE=mcast` and `TT_RESIDENCY_ROWS=mcast`). For `linked`: groups as rectangles of units, one hub each at the
+  highest row and column, then a build-time refusal of an op whose trees meet. One hub makes every inverse of its
+  group: measure a Glimmer chunk.
 - [ ] Recovery after a refusal inside a launched pair is unverified on silicon (`step413_combine_dense`).
 - [ ] Reclaim B's mailbox bytes left by the deleted encoded reads (`dm::RESERVED_ENDPOINTS`).
 - [ ] The `ttinsn_t1` experiment image overflows T1's slot: slim or retire it.
@@ -219,7 +220,6 @@ The plan, with ordered phases and acceptance gates, is [training.md](training.md
 - [ ] FP16 packing of special values against silicon constants (`measured::SILICON` in `step143`).
 - [ ] Negative controls for the `step79`, `step80` and `step81` gates.
 - [ ] A check of the ARC firmware's version; upstream errata reconciled (tt-metal#16439).
-- [ ] The pinned ISA documentation brought up to date (`PINS.toml`).
 - [ ] 8- and 16-bit integer dtypes (each of Burn's integer operations wrapped to its width): only with a consumer. FP8
   (E4M3) weight storage, if a five-bit-exponent product pays.
 - [ ] Burn's portable quantization: only with a consumer.

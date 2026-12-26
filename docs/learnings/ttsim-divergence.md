@@ -54,7 +54,7 @@ small `fork_scope` probe that asserts the refusal beside a surviving control, an
 | 34 | The packer's and unpacker's `STALLWAIT` | no effect: units are synchronous | The waits are needed on silicon. A simulator pass says nothing about them. |
 | 35 (first table) | Retired: a 16-byte output base on the `Src` path | - | As 30: the tile header read as datums. |
 | 36 (first table) | Most of unpacker 1's configuration | words 46, 47, 58, 60, 61, 122-143 (several), non-zero `Unpack_if_sel_cntx*`, `Unpack_Src_Reg_Set_Upd`, `SRCB_SET_Base` refused | A flat `SrcB` unpack does not need them; multi-row staging uses bank turnover. `probe_src::map_the_src_path_configuration_surface`. |
-| 37 | One-row `MOVA2D`, `MOVD2A`, `MOVD2B`, `MOVB2A` | refused; only eight-row `MOVA2D` and four-row Dst-to-Src moves run | Silicon-only. A face-order reorder of a tileized `SrcA` by one-row `MOVA2D`s gave zeros from row 8 on; not diagnosed. |
+| 37 | One-row `MOVA2D`, `MOVD2A`, `MOVD2B`, `MOVB2A` | refused; only eight-row `MOVA2D` and four-row Dst-to-Src moves run | Silicon-only. A face-order reorder of a tileized `SrcA` by one-row `MOVA2D`s gave zeros from row 8 on: the one-row form reads `SrcA` rows 16 to 31 and 48 to 63 as zeros (`MOVA2D.md`, a hardware bug). |
 | 38 | Retired: "`MOVB2D` with `Move4Rows` moves one row" | - | Our encoding. On Blackhole `Move4Rows` is bit 13 and bit 14 is `AddrMod`'s low bit (`probe_src::movb2d_move4_rows_is_bit_13_on_blackhole`). |
 | 39 | FP16 into `SrcB` | the exponent is 32 too high and a mantissa bit is lost | A ttsim bug: silicon gives `SrcA`'s value. Unused. |
 | 40 | `ZEROACC` with the Wormhole `UseDst32b` bit (21) | refused | Blackhole has `UseDst32b` at 18, `AddrMod` at 14 and a three-bit mode at 19-21 (`ZEROACC_BH`; `step9_matmul`). |
@@ -117,7 +117,7 @@ small `fork_scope` probe that asserts the refusal beside a surviving control, an
 | 110 | A host read of `NOC_BRCST_EXCLUDE` (`+0x2C`) | refused; the ten registers below answer | `step173` compares those ten. |
 | 111 | `PACR` `ReadIntfSel` other than 1, 3, 5, 7, 10, 15 | refused | Silicon runs all. An untilize is silicon-only (`step369`). |
 | 112 | A non-zero output ADC `Z` on `PACR` | refused | As 111. |
-| 113 | `PACR` `DstAccessMode` | needs swizzle and remap set; then `0b0011` reads rows `r` and `r + 16` | With both set, silicon's mode 0 addressing moves too (rows 8, 9 for 4, 5). Do not use. |
+| 113 | `PACR` `DstAccessMode` | needs swizzle and remap set; then `0b0011` reads rows `r` and `r + 16` | With both set, silicon's mode 0 addressing moves too (rows 8, 9 for 4, 5), as `Dst.md`'s `Adj32` says: `Dst` must be written under them as well. Do not use. |
 | 114 | Not a divergence: a `PACR` mask is relative to `StartRow` | same as silicon | `PACR.md`'s `(StartRow & ~3) \| i` is wrong. Builders keep `StartRow` a multiple of four. |
 | 115 | A refusal inside a launched pair | the role's thread stays parked and the next kernel reports `Wedged` | No backend pulse there (16). Silicon's recovery should clear it; `step413` computes again on silicon only. |
 | 117 | **BF16 late narrowing**: a BF16 pack from 32-bit `Dst` (`PACR` mode `0x105`) | refused | Every BF16 *result* is silicon-only; BF16 storage, copies, widening through `SrcA` and products have simulator gates (`step74`, `step270`). |
@@ -132,6 +132,8 @@ small `fork_scope` probe that asserts the refusal beside a surviving control, an
 | 126 | The explicit `Src` handover (`0x4300_01e9`, `0x4380_01e9`) and a wait on C6 | refused | Silicon-only (`step104`). The refused Wormhole word `0x4300_0007` reboots a real host. |
 | 127 | Scalar forms: `SUB`, `CMP`, `SHIFT` and `BITWOP` on GPRs; immediate `MULDMAREG`; `CFGSHIFTMASK` other than Add, preserve, width 32, rotation 0; debug reads of words 209-211 | refused | All agree with the page models on silicon (`step100_scalar_config`). |
 | 128 | The five hardware counter banks, the L1 mux register, NIU counters 3, 5, 8, 50, 51 | refused; the wall clock and NIU counters 1, 2, 16-31 answer | Silicon-only (`probe_counters`). |
+| 129 | `LaneConfig`'s `DISABLE_BACKDOOR_LOAD`; `SFPPUSHC` onto a full flag stack | refused; refused | Both work on silicon as the pages say. `datapath::empty_flag_stack` needs them, so `step472_vector_unit_reset` runs it on silicon only; `vector_unit_registers`, the rest of the reset, runs here too. |
+| 130 | `Config` words 203 to 208, the instruction prefetchers' limits and enables | a write is refused (`tensix_cfg_wr32: reg=203`) | Writes and reads back as `InstructionCache.md` says (`1798271930`). Nothing of ours sets them but the thread reset, to 0. |
 
 ## Behaviour worth knowing
 

@@ -490,7 +490,8 @@ hypothesis states its contract, its predicted gain on a named model and its kill
   contract.* **Never bounded or built.** Like H19, it would pay in a model only with cheaper reads.
 - **H23 T0 rewrites its base address for each `B` tile.** **Clears its line, open:** without the rewrite the kernel's
   ceiling rises 20-24% at `[4,16,4]` and 11% at `[8,4,9]`. The build is a subblock's `B` tiles stepped by the
-  unpacker's address counter. It pays in a model only once those blocks' gathers stop binding.
+  unpacker's address counter. It pays in a model only once those blocks' gathers stop binding. Leaving out only the
+  rewrite's wait for the unpacker is bit-exact and gains under 1% there ([failed-approaches.md](failed-approaches.md)).
 
 **F27** in code and documents is the probe of bank-local reads (D3). **F1's decode prediction**, that BFP4 weights
 make a batch-1 product 1.5x faster in proportion to their bytes, was refuted (1.09x): the *entries* paced the unit,

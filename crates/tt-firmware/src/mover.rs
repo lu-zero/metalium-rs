@@ -1478,7 +1478,8 @@ fn release(me: (u8, u8), target: u32) -> Result<(), u32> {
         return Ok(());
     }
     wr(dm::BARRIER_RELEASE_STAGE, target);
-    // The store lands before the NIU reads it.
+    // `publish`'s `fence`, a counter's read and the request's register writes come between the store
+    // and the NIU's read of it. `Ordering.md` promises that order only after a consumed read-back.
     publish();
     let start = noc::wr_acks();
     let mut acks = 0u32;

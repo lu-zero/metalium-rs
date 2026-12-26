@@ -83,6 +83,13 @@ fn job(out: &mut String, k: usize, job: &Job) {
                 loops,
                 half,
             } => {
+                for t in 0..3 {
+                    let code = crate::code::Code {
+                        ins: roles[t].clone(),
+                        loops: loops[t].clone(),
+                    };
+                    assert_eq!(code.unsettled(), None, "role {t}: `datapath::gpr_settled`");
+                }
                 let roles: Vec<String> = roles
                     .iter()
                     .map(|r| format!("{}:{:016x}", r.len(), fnv(r.iter().map(|i| i.word()))))

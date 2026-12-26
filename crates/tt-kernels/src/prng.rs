@@ -290,17 +290,23 @@ impl Kernel {
     /// directive words are carried as NOPs in the host's instruction list
     /// (`Instruction::new` with `NOP`'s definition) and are never pushed.
     pub fn seeded(&self, seed: u32) -> SeededRoles {
-        let nop = encode::nop().unwrap();
-        let words = seed_directive(seed);
+        let directive = seed_program(seed);
+        let words = directive.len() as u32;
         let mut roles = self.roles.clone();
-        let directive = words.map(|w| Instruction::new(w, nop.def()));
         roles[1].splice(0..0, directive);
         let mut loops = self.loops.clone();
         for l in &mut loops[1] {
-            l.start += words.len() as u32;
+            l.start += words;
         }
         (Arc::new(roles), Arc::new(loops))
     }
+}
+
+/// The head of a role program that restarts the PRNG from `seed` before the rest is pushed
+/// ([`seed_directive`]), its words carried as NOPs.
+pub fn seed_program(seed: u32) -> [Instruction; 2] {
+    let nop = encode::nop().unwrap();
+    seed_directive(seed).map(|w| Instruction::new(w, nop.def()))
 }
 
 /// Distinct draws of one `(base)`: each role is an independent tile stream.

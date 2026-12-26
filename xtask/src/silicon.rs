@@ -528,6 +528,8 @@ pub const SMOKE: &[&str] = &[
     "step470_host_slots",
     // Many tensors copied into others in one op: how a sequence's running state is kept.
     "step471_copies_in_one_op",
+    // What a session leaves in the Vector Unit, which no reset bit may clear on Blackhole.
+    "step472_vector_unit_reset::",
     "step391_leave_out::the_mask_s_rows",
     "step391_leave_out::burn_s_op",
     // The ids of a row's k best at any length, as a tree of short choices, and the rows they name

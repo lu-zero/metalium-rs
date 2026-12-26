@@ -14,6 +14,8 @@ new fixed block that overlaps another does not build.
 
 | Region | What holds it |
 |---|---|
+| `B_RESET` | RISCV B's hardwired reset address: a jump to its image |
+| `ARC_COUNTER` | a word the ARC firmware writes at any time: nothing of ours |
 | `IMAGES` | firmware images, a slot a RISC-V role |
 | `MOVER` | the B mover's list, its scratch and the trace chunk it reads |
 | `NC_IMAGE` | the NC writer's image |

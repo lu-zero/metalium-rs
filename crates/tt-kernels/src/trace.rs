@@ -62,6 +62,10 @@ pub enum TraceError {
     /// The tiles have been reset or a mover restarted since the capture: the
     /// programs, descriptors and counters it was made against are gone.
     Stale,
+    /// [`TraceError::Stale`] at the end of a capture, because an op failed on the card meanwhile and
+    /// its recovery reset tiles (why it failed): nothing was kept, and every trace captured before
+    /// the failure is stale too.
+    Lost(String),
     /// A host transfer during the capture -- `what` -- which a replay could
     /// not repeat.
     HostTransfer(&'static str),
@@ -104,6 +108,44 @@ pub enum TraceError {
     },
 }
 
+/// Why a capture that ends keeps nothing, if it does: an op that `failed` in it, and whether the
+/// session's epoch moved since it began (`stale`) with, where a failure on the card moved it, that
+/// failure (`lost`). The failure is told before what it led to: a stale capture that named neither
+/// sent its reader after the resets instead (`1798240502`).
+pub(crate) fn refusal(
+    stale: bool,
+    lost: Option<String>,
+    failed: Option<String>,
+    [scattered, crowded]: [bool; 2],
+) -> Option<crate::tensor::TensorError> {
+    let why = match (failed, lost) {
+        (Some(failed), Some(lost)) if stale && !failed.contains(&lost) => {
+            Some(format!("{failed}; on the card: {lost}"))
+        }
+        (failed, lost) => failed.or(lost.filter(|_| stale)),
+    };
+    let error = match why {
+        None if !stale => return None,
+        None => TraceError::Stale,
+        Some(why) if stale => TraceError::Lost(why),
+        Some(why) if scattered => TraceError::ProgramsScattered(format!(
+            "an op failed during the trace capture ({why}): nothing was kept; taken again once \
+             other traces' programs are evicted (`Session::clear_unprotected_programs`), its \
+             programs pack"
+        )),
+        Some(why) if crowded => TraceError::ProgramsCrowded(format!(
+            "an op failed during the trace capture ({why}): nothing was kept; taken again with its \
+             small ops dealt from other units (`Session::set_spread_capture`), its programs may fit"
+        )),
+        Some(why) => {
+            return Some(crate::tensor::TensorError::Shape(format!(
+                "an op failed during the trace capture ({why}): nothing was kept"
+            )))
+        }
+    };
+    Some(error.into())
+}
+
 impl core::fmt::Display for TraceError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -114,6 +156,11 @@ impl core::fmt::Display for TraceError {
                 f,
                 "the trace is stale: a tile was reset or a data mover restarted since it was \
                  captured, so the programs and counters it names are gone; capture it again"
+            ),
+            TraceError::Lost(why) => write!(
+                f,
+                "an op failed on the card during the trace capture ({why}): nothing was kept, and \
+                 its recovery made every trace captured before it stale; capture them again"
             ),
             TraceError::HostTransfer(what) => write!(
                 f,
@@ -1277,6 +1324,44 @@ pub(crate) fn encode_region(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A capture whose op failed on the card says so, not only that it is stale.
+    #[test]
+    fn a_failure_is_told_before_the_stale_epoch_it_led_to() {
+        use crate::tensor::TensorError;
+        let why = |s: &str| Some(s.to_string());
+        let got = |stale, lost, failed, room| refusal(stale, lost, failed, room);
+        assert!(got(false, None, None, [false; 2]).is_none());
+        // A failure from before the capture is not its own.
+        assert!(got(false, why("list 3 timed out"), None, [false; 2]).is_none());
+        let trace = |e: Option<TensorError>| match e {
+            Some(TensorError::Trace(e)) => e,
+            e => panic!("{e:?}"),
+        };
+        assert_eq!(trace(got(true, None, None, [false; 2])), TraceError::Stale);
+        for (lost, failed) in [
+            (why("list 3 timed out"), None),
+            (None, why("list 3 timed out")),
+            (why("list 3 timed out"), why("matmul: list 3 timed out")),
+            (why("list 3 timed out"), why("matmul: gave up")),
+        ] {
+            // Its programs' room is not why, whatever they were refused for: taking it again would
+            // not bring the traces beside it back.
+            let e = trace(got(true, lost, failed, [true, true]));
+            assert!(matches!(e, TraceError::Lost(_)), "{e:?}");
+            assert!(e.to_string().contains("list 3 timed out"), "{e}");
+        }
+        let room = |s, c| got(false, None, why("no room"), [s, c]);
+        assert!(matches!(
+            trace(room(true, false)),
+            TraceError::ProgramsScattered(_)
+        ));
+        assert!(matches!(
+            trace(room(false, true)),
+            TraceError::ProgramsCrowded(_)
+        ));
+        assert!(matches!(room(false, false), Some(TensorError::Shape(_))));
+    }
 
     /// A capture of one unit whose entries are numbered (word 1), with `PAIR_CALL`s at `calls`
     /// and one op a range of `ranges`.

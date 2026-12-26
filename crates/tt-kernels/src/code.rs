@@ -93,6 +93,33 @@ impl Code {
         out
     }
 
+    /// The first instruction, in the stream the backend receives, that makes the Configuration Unit
+    /// read a GPR the Scalar Unit may still be writing (`tt_isa::hazard::Settling`): silicon then
+    /// takes the old value, now and then, where ttsim never does. Each loop's body is walked twice,
+    /// so what its end leaves unsettled for its start is seen. `MOP`s are left out: no template of
+    /// ours writes a GPR or the configuration.
+    pub fn unsettled(&self) -> Option<Instruction> {
+        use tt_isa::isa::generated::defs;
+        let twice = Code {
+            ins: self.ins.clone(),
+            loops: self
+                .loops
+                .iter()
+                .map(|l| Loop {
+                    count: l.count.min(2),
+                    ..*l
+                })
+                .collect(),
+        };
+        let mut words = twice.expand();
+        words.retain(|i| ![defs::MOP.opcode(), defs::MOP_CFG.opcode()].contains(&i.def().opcode()));
+        // A replay of slots an earlier program recorded expands to nothing the model knows: the
+        // words themselves are walked then.
+        let stream = crate::loops::frontend_stream(&words, None).unwrap_or(words);
+        let mut settling = tt_isa::hazard::Settling::default();
+        stream.into_iter().find(|&i| settling.next(i))
+    }
+
     /// The program as its slot stores it and the length word that names it
     /// (`mailbox::loops`): with loops, a header -- their count, their entries
     /// -- before the code, and `LOOPED` set in the length; without, the code
@@ -279,6 +306,7 @@ pub(crate) fn transfers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::loops::Item;
     use tt_isa::isa::generated::encode;
 
     fn ins(n: u32) -> Vec<Instruction> {
@@ -317,6 +345,32 @@ mod tests {
             "two entries, their count, eight words"
         );
         assert_eq!(words[0], 2);
+    }
+
+    /// A GPR stepped at a loop's end and written to the configuration at its start is seen where
+    /// the loop runs twice, and in a body that is recorded and replayed.
+    #[test]
+    fn a_loop_that_ends_on_a_stepped_gpr_is_unsettled() {
+        let step = encode::adddmareg(10, 11, 10).unwrap();
+        let write = tt_isa::backend::write_word(10, 72).unwrap();
+        let of = |body: Vec<Instruction>, count| {
+            let len = body.len() as u32;
+            let loops = vec![Loop {
+                start: 1,
+                len,
+                count,
+            }];
+            let ins = [ins(1), body].concat();
+            Code { ins, loops }.unsettled()
+        };
+        assert_eq!(of(vec![write, step], 1), None);
+        assert_eq!(of(vec![write, step], 9), Some(write));
+        let settled = vec![write, step, crate::datapath::gpr_settled()];
+        assert_eq!(of(settled, 9), None);
+        let body: Vec<Item> = [step, write].map(Item::I).to_vec();
+        let replayed = crate::loops::lower_with(&[Item::Repeat { times: 40, body }], false).words;
+        assert!(replayed.iter().any(|i| i.def().mnemonic() == "REPLAY"));
+        assert_eq!(Code::plain(replayed).unsettled(), Some(write));
     }
 
     #[test]

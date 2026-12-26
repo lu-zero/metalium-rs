@@ -52,8 +52,22 @@ _start:
 3:
     j       3b
     .size _start, . - _start
+
+    // RISCV B's reset vector, at L1 0 (`link_b.x`; no other image keeps it): on to `_start`,
+    // past the word the ARC firmware counts in while the chip runs (`tt_isa::l1::ARC_COUNTER`).
+    // `nop`s, never run, fill the region.
+    .section .text.reset, "ax"
+    .global _reset
+    .type _reset, @function
+_reset:
+    j       _start
+    .rept {reset_nops}
+    nop
+    .endr
+    .size _reset, . - _reset
 "#,
     main = sym crate::main_trampoline,
+    reset_nops = const tt_isa::l1::ARC_COUNTER.end / 4 - 1,
 );
 
 extern "Rust" {

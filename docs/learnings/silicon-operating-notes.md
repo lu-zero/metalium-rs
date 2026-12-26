@@ -184,6 +184,10 @@ mover, queue, stream, role and barrier words (`DataMover::dump_stall`), then eve
   compute.
 - Tensix, baby cores and NoC all run at 1.35 GHz. The tile timestamper counts the same clock.
 
+- **The ARC firmware writes L1 `0x10` of every Tensix tile at any time** (bundle 19.3.0 on; `TensixTile/L1.md`): a
+  counter of its throttle changes, odd while kernels should slow down. `l1::ARC_COUNTER` keeps `0x10..0x20` free: RISCV
+  B's image starts with a jump over it, and its link fails if code lies there.
+
 ## Reset, and what outlives a program
 
 Nothing is fresh on silicon. L1, GDDR, `Dst`, the `Config` banks and per-thread state all survive a program, and L1
@@ -197,7 +201,26 @@ and GDDR survive the process.
 | `Config`, GPRs, RWCs, ADC counters | programs | Establish all of it. An ADC copy that left unpacker 0's `Y` counter on its last row made a later CNN learn differently; a widening that set only `X` read the wrong face after any product. |
 | Unpack modes such as `Haloize_mode` | programs | Configurations write the whole word, with the mode clear. |
 | `SFPLOADMACRO` configuration | programs | Restore it with `MacroConfig::teardown`. |
-| `cfg0` (CSR `0x7c0`) | perhaps a core reset | Images set the bits they need unconditionally. |
+| `cfg0` (CSR `0x7c0`) | programs; not a core reset, which gives the CSRs their reset values (`SoftReset.md`) | Images set the bits they need unconditionally. |
+| The Vector Unit's lane flags and flag stack, `LaneConfig`, constants, macros | programs, processes, the backend pulse | `datapath::vector_unit_reset`, run by every `session::reset_thread_state`. |
+
+- **Bit 10 of `SOFT_RESET_0` is never set, only cleared.** `SoftReset.md` makes setting it undefined on
+  Blackhole: asserted as a Matrix Unit instruction starts, it can leave that instruction's thread waiting for good, and a
+  pulse can leave the Matrix Unit dropping its writes to some columns of `Dst` until the next chip reset. It was the
+  only bit that reset the Matrix and Vector Units, so:
+  - the pulse is `tensix::BACKEND_PULSE_MASK`, every other backend bit. It still takes the `Src` banks back and zeroes
+    their data (bits 15, 16 and 19 to 22);
+  - `session::reset_thread_state` sets what bit 10 gave (`step472_vector_unit_reset`): the Vector Unit's registers and
+    flag stack (`datapath::vector_unit_reset`), and its PRNG and the Matrix Unit's from seed 0. The pulse left every
+    lane's PRNG at 0; the seed gives each lane its own state. `LReg[16]`, which only macros read, keeps its value.
+- **The Vector Unit's flag stack outlives a program cut short, and must be emptied.** Its depth is a four-bit count that
+  no instruction reads. Scopes left open add up over sessions; once a push brings the count to 16 the stack reads as
+  empty, and the pop then enables every lane, not those saved.
+  - An integer remainder, four scopes deep, is right with up to 12 left. With 13 or 14 **every result is wrong and
+    nothing says so**; with 15 its domain check refuses it. A float remainder is wrong, silently, with 15 (`1798253750`).
+  - The fault shows elsewhere: 14 left on tile (3, 4) stopped a Glimmer chunk on tile (11, 10), whose mover read the
+    ring rows (3, 4) had computed (`1798255437`).
+  - `datapath::empty_flag_stack` pops until each lane finds the stack empty, in every `session::reset_thread_state`.
 
 - **The backend soft-reset pulse does not free every thread.**
   - A thread blocked in `SEMWAIT` survives it. `session::reset_thread_state` releases every semaphore first (row 65).
@@ -295,6 +318,11 @@ requests, each with a reservation of its own. Half of the model on that card, ch
   acknowledgements before the next entry. A barrier's release waits between its rectangles. **Between ops**, `barriers.rs`
   keeps a barrier where two units' trees share a router (`noc::multicast::Tree`).
 - **Within one op nothing orders different units' multicasts.** The rule covers them too, but they did not hang here.
+  The one default op whose units multicast at once is the stream's sum and norms (`sandwich::linked`, Muse Glimmer's),
+  counted with `Tree` on 120 units: a chunk of 960 rows has eight groups of 15 units, a hub a row and norm, and 1,742 of
+  its 1,770 pairs of hubs meet. A step of one tile row has one group whose two hubs follow each other through the op's
+  own credits. Groups that are whole rectangles of units, each with one hub at its highest row and column, never meet
+  (open in the [roadmap](../plans/roadmap.md#firmware-and-hardware)).
 - **A storm of multicasts does not reproduce it.** The old mover passed all of these on card 0: the streamed products
   alone, 436,816 replays (`1798212794`); six senders of seven-request chunks, 189 M each quiet (`1798214654`), 52 M
   among other writes (`1798214050`); twelve senders whose trees cross, 41 M small (`1798212131`) and 19.5 M of 16 KiB
@@ -306,7 +334,8 @@ requests, each with a reservation of its own. Half of the model on that card, ch
 ## GDDR
 
 - Eight channels, three endpoints each, 16 GT/s: 512 GB/s. `dram::CHANNEL_BYTES` stops 16 MiB short of 4 GiB because
-  the simulator does and an unanswered access hangs a card (row 63).
+  the NoC cannot reach the rest: an address there goes to the tile's own registers (hardware bug BH-35, NoC `README.md`;
+  the simulator stops there too, row 63). Never write there.
 - **Read alignment is mod 64, for any length.** Tile slots are multiples of 64, so a partial read at the same offset
   in a GDDR slot and an L1 slot is always legal (`step190_thin_matmul`). Writes from L1 need mod 16.
 - **BF16 face rows need care.** Each is 32 bytes at 16 or 48 mod 64. A read can put it only in a row of its own
@@ -450,7 +479,10 @@ change.
 ### RISCV B's code placement
 
 - **Every baby core's instruction cache is 4 KiB: 128 sets, two 16-byte lines each**, LRU-like. A miss is about 6.9
-  cycles a line, with a sequential prefetcher (geometry measured on B and NC, capacity on all five: `probe_icache`).
+  cycles a line (geometry measured on B and NC, capacity on all five: `probe_icache`). `InstructionCache.md` lists
+  smaller caches: on our cards the measurement stands, with the prefetchers off too (`1798271932`).
+  **The prefetchers are off** in every session: a thread reset zeroes their fields (`Config` words 203 to 208, read back
+  as 0, `1798271933`). Turning them on works and gains nothing ([failed-approaches.md](failed-approaches.md)).
   Addresses share a set when `a / 16 % 128` is equal, and a third hot line in a set makes all three miss.
 - So a change's cost is where it lands, not only its size. The per-entry path is placed first (`.text.hot`,
   `sections.x`). Keep `run_entries_based` one function (splitting it cost 3.5% of a decode step), keep cold paths
@@ -526,8 +558,10 @@ number, so arm it with `Bank::own_mode`. Banks can be read while they count, abo
   `Before`.
 - **A stepped GPR and `WRCFG`.** After `ADDDMAREG`, the next `WRCFG` can read the old value and the unit works at the
   previous address. Put `datapath::gpr_settled` between them, between two tiles too: without it one output tile in a
-  run was occasionally wrong (`step246_dst_subblocks`, row 104). `SETDMAREG` then `WRCFG` needs nothing.
-  `matmul::gpr_step` steps two GPRs with no settle; it passes but is not safe by construction.
+  run was occasionally wrong (`step246_dst_subblocks`, row 104). `ScalarUnit.md` asks for that wait
+  on C0 and says that `NOP`s do not replace it. `tt_isa::hazard` refuses a program without it (`GprNotSettled`).
+- **`SETDMAREG` then `WRCFG` has no wait in our programs.** The page asks for the same one there. None has gone wrong on
+  silicon: a measurement, not a guarantee. `SETDMAREG` takes one cycle, `ADDDMAREG` three or four.
 - `REPLAY` can record a body without running it, SFPU instructions and `PACR`s in one body, on the pack role
   (2026-12-25, card 0, `1798225450`). The kernel that did is not in the tree, so no gate covers it.
 - **Configuration published from a tight `REPLAY` body** needs `STALLWAIT(EVERYTHING, CONFIG_BUSY)` between the last
@@ -619,8 +653,9 @@ number, so arm it with `Bank::own_mode`. Banks can be read while they count, abo
   (`probe_addr_mod_sweep`).
 - **`Dst` in two halves works** (`step246_dst_subblocks`): math fills one half while the packer drains the other,
   handed over by semaphores starting at `(0, 2)`. A reload into the free half by `UnpackToDst` while `MVMUL`s run
-  gives products wrong by whole terms (cause not isolated), so reloads take the half from the math role with no
-  `MVMUL` running.
+  gives products wrong by whole terms: unpacks to `Dst` and the Matrix Unit share one write path, and two writes in one
+  cycle merge, whichever halves they are for (`Dst.md`). So reloads take the half from the math role
+  with no `MVMUL` running (C4 before its post), and it takes the half back after the unpack (C1).
 - `Dst` rows from 256 (`kernel::SPILL_ROW`) survive the unpacker and packer within one kernel (`step324_route`). They
   are not kept across programs.
 - **A tile pair is bound by its `MVMUL`s.** Compute only live rows (`matmul::LiveRows`): 16 `MVMUL`s a pair instead of
