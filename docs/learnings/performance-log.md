@@ -30,6 +30,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Qwen4-35B-A3B: two tokens guessed a round, on by default](#qwen4-35b-a3b-two-tokens-guessed-a-round-on-by-default-2026-12-24-cards-0-and-1) | 2026-12-24 | 40 layers over two cards: a greedy token 52.98 -> 38.08 ms, a sampled one 63.15 -> 40.14; the same agreement with HuggingFace |
 | [Weight streaming: a chunk's products over resident strips of `A`, kept](#weight-streaming-a-chunks-products-over-resident-strips-of-a-kept-2026-12-24-card-0) | 2026-12-24 | Muse Glimmer's four products of a 960-row chunk 4.36 -> 2.85 ms a layer, bit for bit; the whole model's chunk 496.6 -> 403.3 ms on two cards, a 262,144-token prompt 207.6 -> 181.5 s, decode flat |
 | [Muse Glimmer 1.5: a prompt of 262,028 tokens, and a shorter `silu_mul`, kept](#muse-glimmer-15-a-prompt-of-262028-tokens-and-a-shorter-silu_mul-kept-2026-12-24-cards-0-and-1) | 2026-12-24 | 250.4 -> 207.6 s to read it, a chunk past 66,240 positions 1,025 -> 830 ms, a step with four full slots 76.7 -> 73.7 ms; `silu_mul` 423 -> 331 us |
+| [Muse Glimmer 1.5 guesses its tokens](#muse-glimmer-15-guesses-its-tokens-2026-12-26-cards-0-and-1) | 2026-12-26 | a round of 8 for four users 81.4 ms, 3.66 tokens a slot, against 57.1 ms a step; at 262,144 positions 102.7 ms against 73.9; 30 minutes of its server |
 | [Muse Glimmer 1.5: a short prompt goes ahead of the rest of a long one](#muse-glimmer-15-a-short-prompt-goes-ahead-of-the-rest-of-a-long-one-2026-12-26-cards-0-and-1) | 2026-12-26 | under 960 tokens to read, the first token after 1.1 s median, not 26.2; over 8,000, ~99 s, not ~61 |
 | [Muse Glimmer 1.5: earlier conversations from the host's memory, ten minutes of its server](#muse-glimmer-15-earlier-conversations-from-the-hosts-memory-ten-minutes-of-its-server-2026-12-26-cards-0-and-1) | 2026-12-26 | half of the prompt tokens not read again; a follow-up's first text 101.7 -> 33.1 s in minutes 5 to 10 |
 | [Muse Glimmer 1.5 at 256k with streamed weights and the faster attention, and 30 minutes of its server](#muse-glimmer-15-at-256k-with-streamed-weights-and-the-faster-attention-and-30-minutes-of-its-server-2026-12-25-cards-0-and-1) | 2026-12-25 | a prompt of 262,377 tokens 180.7 -> 164.0 s; the server: 168 replies, no hang, no failure, no conversation reused |
@@ -581,6 +582,150 @@ takes 1,261 SFPU instructions a tile, not 3,879, and is within 1.132e-4 (relativ
 (`SILU_MUL_APPROX_BOUND`, derived beside its test). Half the model at 4 layers, card 0: the op 422.8 -> 330.9 us (profiles
 `1798094025`, `1798109615`), its kernels 53% of it before and 29% after, so its reads bind it now. The chunk, with the shared reads: 34.30
 (`1798093708`) -> **33.52 ms** (`1798109292`).
+
+## Muse Glimmer 1.5 guesses its tokens (2026-12-26, cards 0 and 1)
+
+Rounds of the DFlash-2 draft and the model's check in one trace ([how](../../crates/tt-models/src/glimmer/README.md#guessed-tokens)).
+Performance contract, HiFi2, release. This section starts with the merged branch (`1e04cce2`, four slots, rounds of 8, one run each);
+from "The prompt set" on, it was measured 2026-12-23 to 25 on the branch as it grew.
+
+| | a token a step | rounds of 8 |
+|---|--:|--:|
+| a pass for four users, slots of 4,800 positions | 57.07 ms (`1798266519`) | **81.42 ms** (`1798266961`) |
+| tokens a slot a pass, eight greedy replies of 256 | 1 | 3.66 |
+| a pass, 262,144 positions, every slot full | 73.90 ms (`1798234776`) | **102.65 ms** (`1798259443`) |
+| a prompt that fills them | 262,377 tokens in 164.0 s | 262,280 in 167.2 s |
+| GDDR free a card, on the fullest channel | | 0.588 GB, 0.016 GB (`1798279222`) |
+
+Tokens a round by reply: tides 2.41, story 2.32, lru 2.63, translate 3.32, trains 5.61, bug 5.93, extract 6.38, count 6.54. The reply over
+full caches quotes its prompt: 4.0 tokens a round (116 in 29).
+
+**Agreement** (`step398_glimmer::four_sequences`, `1798257286`, 116 positions): checked eight at a time top-1 99.14%, top-5 100%, PCC mean
+0.999797, least 0.997757; a token a step 99.14%, 100%, 0.999774, 0.995729.
+
+**Its server, 30 minutes** (`1798260562`: six clients on four slots of 263,033 positions, prompts to 87,283 tokens, greedy and sampled):
+318 requests, no failure, 3.91 million prompt tokens of which 1.79 not read again, 28,833 written. A reply's token every 51 ms (median over
+replies of more than 20 tokens, prompts being read beside them; p90 75), against 116 (150) in the ten minutes without rounds (`1798252409`).
+The first token after 1.2 s for a prompt with under 960 tokens to read (median; most 32.3), 44 s to 8,000, 77 s over that.
+
+**Stress** (`stress_glimmer::both_halves_on_two_cards`, `1798256355`, four layers, 10 minutes): 9,096 chunks and 3,032 rounds, each the tokens it
+gave the first time. **Forced calls** (`silicon_serve::glimmer_makes_the_calls_it_is_asked_for`, `1798258214`): right, and 196 tokens chosen
+again from passes of up to 8 as they were first, 10.9 ms each.
+
+**Saved traces** hold rounds too: on dummy cards, four layers and four slots of 9,600 positions build in 38.5 s and are put back in 1.1 s.
+
+GDDR is counted with the rings each slot's prompt leaves behind, 384 MB a card. Without saved traces a build leaves those on the host, and
+right after one 0.971 and 0.064 GB are free (`1798259443`). The first commit then puts them on the cards: 7.1 s, once
+(`1798282946`). Four commits of a full prompt took 9.9 s together (2.47 s each on average): those 7 s, the copy of the prompt to the host's
+memory, made at its end, and the copies to the slots.
+
+**The same replies both ways** (`1798266519` a token a step, `1798266961` in rounds, one build): four of eight are the same for all 256 tokens.
+The other four part at tokens 29 to 179, each to the step's second choice, which was 0.025 to 0.061 of a logit behind. The steps
+themselves part from those of 2026-12-24 in three replies, at gaps of 0.029 to 0.063.
+
+**The prompt set, on a host** (`tt_models::prompt_sets::muse_glimmer_1_5`: four chat prompts at `reasoning_effort="low"`,
+greedy continuations of 20, 32, 32 and 32 tokens; F32, burn-flex, 2026-12-23). The target's own greedy choice equals the
+continuation at all 116 tokens.
+
+| block (drafts + 1) | tokens a round, whole blocks only | rounds | tokens a pass to the transcripts' ends (112 tokens) | sampled at the served defaults, estimate |
+|--:|--:|--:|--:|--:|
+| 4 | 3.34 | 32 | 3.20 (35 passes) | 3.19 |
+| 8 | 4.33 | 24 | 4.00 (28) | 4.47 |
+| 12 | 4.28 | 18 | 4.48 (25) | 4.52 |
+| 16 | **5.08** | 12 | **4.48** (25) | 5.67 |
+
+| tokens a pass to the end, block | 4 | 8 | 12 | 16 |
+|---|--:|--:|--:|--:|
+| What is the capital of France? | 3.17 | 3.80 | 3.80 | 3.17 |
+| Write a Python function that returns the n-th Fibonacci number. | 3.10 | 3.44 | 4.43 | 4.43 |
+| What is 17 multiplied by 24? Show your steps. | 3.44 | 5.17 | 6.20 | 7.75 |
+| Explain what a hash table is to a beginner. | 3.10 | 3.88 | 3.88 | 3.88 |
+
+Accepted drafts in the 12 whole rounds of block 16: 0, 1, 1, 2, 2, 2, 4, 4, 4, 4, 10, 15.
+
+The control: the features entering the layers instead of leaving them give 4.31 tokens a pass at block 16, not 4.48; the head's logits
+scaled and capped give 3.29.
+
+**Acceptance on the cards' own replies** (`glimmer-acceptance` over 256-token transcripts written by the served model, F32 host draft
+and target, greedy; tokens a round, the free one included):
+
+| transcript | block 8 | block 16 | | transcript | block 8 |
+|---|--:|--:|---|---|--:|
+| tides (prose) | 2.39 | 2.59 | | count | 6.38 |
+| story (prose) | 2.31 | 2.36 | | trains (word problem) | 5.58 |
+| lru (code) | 2.74 | 3.10 | | extract (JSON) | 5.12 |
+| bug (code repair) | 6.38 | | | translate | 3.36 |
+
+Eight prompts, half of them easy to predict: read the prose rows for ordinary chat. Drawn as served (temperature 1, top-p 0.95,
+top-k 64), four of them at block 8: tides 2.55, story 2.19, lru 2.80, bug 4.42. The rest of block 16 was not run on the host.
+
+**The whole model on two cards** (greedy, four slots of 4,800 positions, performance contract; a plain step is 54.14 ms,
+`1798073538`). A round of 8 takes **83.6 ms** (`1798098992`, again `1798101776`), of 16 126.3 (`1798099839`):
+
+| transcript | tokens a round of 8 | against steps | tokens a round of 16 | against steps |
+|---|--:|--:|--:|--:|
+| tides (prose) | 2.32 | 1.50x | 2.46 | 1.05x |
+| story (prose) | 2.30 | 1.49x | 2.36 | 1.01x |
+| lru (code) | 2.60 | 1.68x | 3.00 | 1.29x |
+| translate | 3.36 | 2.18x | 3.87 | 1.66x |
+| trains (word problem) | 5.63 | 3.65x | 6.87 | 2.95x |
+| bug (code repair) | 5.93 | 3.84x | 8.23 | 3.53x |
+| count | 6.38 | 4.13x | 8.19 | 3.51x |
+| extract (JSON) | 6.38 | 4.13x | 9.07 | 3.89x |
+| all, tokens over rounds | 3.62 | **2.35x** | 4.18 | 1.79x |
+
+A block of 8 wins on every one. Replies drawn as served, and long contexts, are not timed on two cards yet.
+
+**The replies are not token for token those of plain steps.** The same build wrote all eight both ways (`1798100999`,
+`1798101776`): six are the same for their 256 tokens; tides parts at its token 54 and story at 29, where the step's two likeliest
+tokens lie 0.079 and 0.007 apart in logits. Up to there 1,613 tokens can be compared, 14 of them with a runner-up within 0.079,
+and 1,611 agree. A pass of eight rows and one of one row round differently (other splits of the products), which ADR 0008 allows;
+a pass of eight is as near the base model: over the prompt set's 116 positions top-1 and top-5 100%, PCC 0.999822 mean and 0.998894
+least, a token a step 100%, 100%, 0.999819, 0.998817 (`step398_glimmer::four_sequences_on_two_cards_agree_with_transformers`,
+`1798110088`).
+
+**Cost** (card 0, one card's half, 4 layers, four slots, 8,192 positions, performance contract):
+
+| | first (`1798081532`) | now (`1798090147`) |
+|---|--:|--:|
+| a round of 8 | 33.83 ms | **25.13 ms** |
+| of 8, every slot sampled | 38.03 | 29.80 |
+| a round of 16 | 81.53 | **35.08** |
+| of 16, every slot sampled | 87.94 | 42.16 |
+| a chunk of 960 that also feeds the draft | 45.67 | 46.38 |
+
+Beside them a plain step is 6.49 ms, a check of 8 rows alone 8.54, of 16 43.96 with a composed argmax since replaced (`1798082603`),
+and a chunk without the draft 34.11. What changed: the draft's attention is `burn_tt::attention_bounded` (its scores' scale moved into
+the query norm's gains); the likeliest tokens come with their values (`burn_tt::top_k_pairs`), not gathered from a restacked table;
+a ring's rows are written a batch an op; the native argmax takes any number of rows; the tables are uploaded as a round reads them, so
+both captures keep their L1 plan (refused before: `xtask plan --filter glimmer_half_layers` with `TT_GEN_ROUNDS` shows it with no card).
+
+Where a round of 8 goes at 4 layers (profile `1798090705`, 24.1 ms): masks and indices 1.3 ms, the draft's five layers 10.8, its head,
+pick and walk 3.2, the check 5.1, the commit to the rings 1.8, the head and argmax 2.0.
+
+**Full caches, before attention read each key once for a few rows**
+
+- At 262,144 positions, three slots, rounds of 8 (`1798157350`, performance contract, one run): builds with 2.07 GB a card
+  free (0.234 GB on the fullest channel) once traces share their scratch and a chunk's weights stream; a prompt of 262,633
+  tokens is read in 186.1 s, copied to a slot in 1.95 s, and the three facts asked for are recalled. Before: refused for
+  GDDR with four slots (`1798106066`) and three (`1798110901`), then built with 0.116 GB and refused the copy (`1798125163`).
+- **A round over full caches was dear**: 157.1 ms with three slots, against 73.7 ms for a plain step with four (83.6 against
+  54.1 at 8,192 positions). The reply, which quotes the prompt, took 3.84 tokens a round (119 in 31): 40.9 ms a token.
+  Break-even is 2.13 tokens a round and prose gets 2.3, so by these numbers prose gains about 8% there. A plain step with
+  three slots, and prose itself, were not timed at this length. Where the 73 ms over the short round goes, by a profile of
+  half the model (four layers, one of them global, three slots, card 0, performance contract, run `1798163807`):
+  - **The attention**, 5.32 ms a global layer, ~69 ms over 13. 1,096 MB in 518,456 reads of one tile, 469 MB of it
+    different: a slot's 128 query rows and their keys are five tile rows, each a chain of its own over the same keys, so
+    the five units that want a piece of the keys read it twice between them (they share in fours) and its bias five times.
+    One chain a slot would read each key once.
+  - **The bias of a global layer**, ~8.2 ms once a round: a row a key and 32 columns a slot of positions, repeated,
+    compared and cast. The repeat alone was 1,060,352 reads of 64 B. A plain step makes the same with a column a slot.
+    Now one table of row numbers (a column a sequence, and a tile's columns a sequence for a model that drafts: 0.1 GB a
+    card at this length) less the positions, clamped and scaled: the round 37.15 -> 31.50 ms and a plain step
+    10.13 -> 8.13 ms, on the same half model (`1798168788`, `1798168820` against `1798163064`, `1798163436`). A first try
+    that made a sequence's columns apart and joined them made the round slower (39.09 ms, `1798166815`). By the profile
+    `1798168901` the bias still takes ~2.5 ms. A row that is the left operand is expanded first (0.3 ms of those), so
+    the table is on the left since; that was not timed.
 
 ## Muse Glimmer 1.5: a short prompt goes ahead of the rest of a long one (2026-12-26, cards 0 and 1)
 

@@ -27,7 +27,7 @@ for a 200. It holds its cards for as long as it runs, and knows nothing of other
 | [`qwen3.5-4b`](../tt-models/src/qwen35/README.md) | `0` | 4,096 | 262,144 | by context; 32 on two cards | 1 | yes |
 | [`inkling-2-mini`](../tt-models/src/inkling/README.md) | `tp:0,1`; `0` only with `--experts bfp4` | 2,048 | 1,048,576 | 8 | 1 | yes |
 | [`qwen4-35b-a3b`](../tt-models/src/qwen4/README.md) | `pipeline:0,1`, half the layers a card | 9,216 | 1,048,576 | 64, 256, 1,024; past 24,576 positions 1,024 alone | 1, or more | yes |
-| [`muse-glimmer-1.5`](../tt-models/src/glimmer/README.md) | `tp:0,1` | 262,144 | 1,048,576 | 128, 960 | 4 | yes, not enforced |
+| [`muse-glimmer-1.5`](../tt-models/src/glimmer/README.md) | `tp:0,1` | 262,144 | 1,048,576 | 128, 960 | 4 | yes |
 
 - *Longest* is what the model was trained for; more is refused at once. What the cards hold is less and found by
   building: a context that does not fit is an error that says what would need less memory. Inkling needs `--topology
@@ -53,7 +53,7 @@ for a 200. It holds its cards for as long as it runs, and knows nothing of other
 | `--decode-share <x>` | 0.5 | the share of the time replies keep while a prompt is read, 0 to 0.9 |
 | `--keep <GB>` | what is free, less 2 GB | each card's memory for earlier conversations |
 | `--keep-host <GB>` | a quarter of what is available | the host's memory for conversations the cards have dropped |
-| `--guess on\|off` | on for Qwen4 | guess tokens with the model's own layer for it (Qwen4) |
+| `--guess on\|off\|n` | on for Qwen4 and Muse Glimmer | guess a request's next tokens and have the model check them, `n` a pass (Qwen4 3; Muse Glimmer 8, or 4 or 16, with `fetch-weights --model muse-glimmer-1.5-assistant`) |
 | `--bind <addr>` | `127.0.0.1:8000` | |
 | `--grace <seconds>` | 30 | how long replies may go on after a stop |
 | `--queue <n>` | 32 | requests that may wait for their first token; one more is a 429 |

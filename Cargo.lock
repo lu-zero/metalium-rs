@@ -5333,6 +5333,8 @@ dependencies = [
  "memmap2",
  "rayon",
  "safetensors 0.7.0",
+ "serde",
+ "serde_json",
  "tt-isa",
 ]
 
@@ -5373,6 +5375,7 @@ dependencies = [
  "http-body-util",
  "image",
  "libm",
+ "safetensors 0.7.0",
  "serde_json",
  "tokio",
  "tower",

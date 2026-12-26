@@ -2,6 +2,7 @@
 //!
 //! Dev-only (`xtask/src/ship.rs`): it depends on burn-flex as the host reference.
 
+pub mod acceptance;
 pub mod attention_sinks;
 pub mod batched;
 pub mod chosen_keys;

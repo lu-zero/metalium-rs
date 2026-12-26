@@ -16,8 +16,12 @@
 //! not negative. With `R >= window - 1 + c` a chunk of `c` rows never overwrites a position one of
 //! its rows still sees, a padded chunk's rows past its prompt included.
 //!
-//! **Sequences.** A chunk is `c` positions of one sequence. A step is one token of each of `n`
-//! sequences, each at its own position.
+//! **Sequences.** A chunk is `c` positions of one sequence. A step is `r` consecutive tokens of each of
+//! `n` sequences, each from its own position on: one, or a drafted token's and those before it, which
+//! a step checks. What it writes past the tokens a sequence keeps is overwritten or masked before
+//! anything reads it: a row holds a position later than every query, or one a ring has not reached.
+
+mod draft;
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -30,6 +34,9 @@ use burn::tensor::{Bool, DType, IndexingUpdateOp, Int, Tensor, TensorData};
 use burn_tt::storage::RowSource;
 use burn_tt::{BoundedBias, BoundedKeys, BOUNDED_MASKED};
 
+pub use draft::Round;
+use draft::{DraftIndex, ShardedDraft};
+
 use super::GlimmerConfig;
 use crate::generate::{float_input, input, TracedBackend};
 use crate::qwen35::rms;
@@ -39,6 +46,9 @@ use crate::rope::{LongRope, Rope};
 /// (`burn_tt::attention_bounded`, the performance contract); fewer compose. Its bound holds by the
 /// model's shape: unit-normed queries and keys of `d` give `|q k| <= qk_scale sqrt(d)`, 43.8.
 const BOUNDED_ROWS: usize = 128;
+
+/// The tokens of a sequence a step may take: those a tile's rows are whole multiples of.
+pub const STEP_ROWS: [usize; 5] = [1, 4, 8, 16, 32];
 
 /// Rows a ring is whole multiples of: the most keys the card's op takes a block.
 const RING_BLOCK: usize = 256;
@@ -268,7 +278,9 @@ pub struct ShardedGlimmer<B: Backend> {
     kv: DType,
     /// Whether passes attend by `burn_tt::attention_bounded`: `None`, where a card has it.
     bounded: Option<bool>,
-    /// [`Weights::files`]: empty, and no trace snapshot is kept, where there are none.
+    /// Its draft for speculative decoding ([`Self::with_draft`]).
+    draft: Option<ShardedDraft<B>>,
+    /// [`Weights::files`], its draft's too: empty, and no trace snapshot is kept, where either has none.
     files: String,
 }
 
@@ -276,7 +288,8 @@ pub struct ShardedGlimmer<B: Backend> {
 #[derive(Clone, Debug)]
 pub struct ShardedCache<B: Backend> {
     /// `[shard][k0, v0, k1, v1, ..]`, each `[batch, 1, rows, kv_heads / n head_dim]`, `rows` the
-    /// ring's for a sliding layer and `max_len` for a global one.
+    /// ring's for a sliding layer and `max_len` for a global one; then a draft's layers', a row a
+    /// head and the ring's rows ([`draft`]).
     state: Vec<Vec<Tensor<B, 4>>>,
     index: Vec<Index<B>>,
     batch: usize,
@@ -297,8 +310,13 @@ struct Index<B: Backend> {
     global: Tensor<B, 1, Int>,
     ring: Tensor<B, 1, Int>,
     rope: LongRope<B>,
-    /// The rows of zeros that fill a step's heads up to whole tiles ([`Heads::filled`]).
-    fill: Option<Tensor<B, 4>>,
+    /// The rows of zeros that fill a step's heads up to whole tiles ([`Heads::filled`]), by the
+    /// step's rows a sequence; none where there is nothing to fill.
+    fills: Vec<(usize, Tensor<B, 4>)>,
+    /// Row `i` all `i`, as F32 (exact to 2^24): a column a sequence, and for a model that drafts a
+    /// tile's columns a sequence. A step's bias is made from these ([`ShardedCache::later`]).
+    counted: Vec<Tensor<B, 2>>,
+    draft: Option<DraftIndex<B>>,
 }
 
 /// What one pass reads its caches by, on one shard.
@@ -306,6 +324,9 @@ struct Pass<B: Backend> {
     global: Access<B>,
     sliding: Access<B>,
     rope: Rope<B>,
+    /// The rotary rows of its own positions, a sequence's together, and their rows in a ring.
+    own_rope: Rope<B>,
+    ring_rows: Tensor<B, 1, Int>,
 }
 
 /// How a pass writes one kind of layer's cache and reads it back.
@@ -319,12 +340,12 @@ struct Access<B: Backend> {
 
 /// Which keys each query sees.
 enum Seen<B: Backend> {
-    /// Not those marked: `[1, 1, t, len]`, or `[n, 1, 1, len]` for a token of each sequence.
+    /// Not those marked: `[1, 1, t, len]`, or `[n, 1, r, len]` for `r` tokens of each sequence.
     Marked(Tensor<B, 4, Bool>),
-    /// A token of each sequence's, for `burn_tt::attention_bounded`: `[len, n]`, a row a key, and
-    /// the rows of zeros its heads are filled with ([`Index::fill`]).
+    /// A step's, for `burn_tt::attention_bounded`: a row a key, and the rows of zeros its heads are
+    /// filled with ([`Index::fills`]).
     Stepped {
-        bias: Tensor<B, 2>,
+        bias: BoundedBias<B>,
         fill: Option<Tensor<B, 4>>,
     },
     /// A chunk's, for `burn_tt::attention_bounded`: the cache's, a row a key, and, where the cache's
@@ -374,8 +395,14 @@ impl<B: TracedBackend> ShardedCache<B> {
                 input(t);
             }
             input(&ix.column);
-            for t in ix.rope.tables().iter().chain(&ix.fill) {
+            for t in ix.rope.tables().iter().chain(ix.fills.iter().map(|f| &f.1)) {
                 float_input(t);
+            }
+            for t in &ix.counted {
+                float_input(t);
+            }
+            if let Some(draft) = &ix.draft {
+                draft.upload();
             }
         }
     }
@@ -418,31 +445,48 @@ impl<B: Backend> ShardedCache<B> {
         self.state = state;
     }
 
-    /// The pass on shard `s` of positions `own` (`[rows]`): a chunk of one sequence, consecutive,
-    /// or one position a sequence. Global layers attend to the first `len` positions.
-    fn pass(&self, s: usize, own: Tensor<B, 1, Int>, len: usize, bounded: bool) -> Pass<B> {
+    /// The pass on shard `s` of positions `own` (`[rows]`): a chunk of one sequence, or, with `step`,
+    /// as many of each sequence, end to end; consecutive in each. Global layers attend to the first
+    /// `len` positions.
+    fn pass(
+        &self,
+        s: usize,
+        own: Tensor<B, 1, Int>,
+        len: usize,
+        bounded: bool,
+        step: bool,
+    ) -> Pass<B> {
         let [m] = own.dims();
         let n = self.batch;
         assert!(
-            n == 1 || m == n,
-            "a chunk of one sequence or a token of each"
+            m % n == 0 && (n == 1 || step),
+            "a chunk of one sequence or as many tokens of each"
         );
+        // The rows of a sequence.
+        let r = m / n;
         assert!(len <= self.max_len, "{len} of {} positions", self.max_len);
         let ix = &self.index[s];
         let ring = self.ring;
         let at = |rows: Tensor<B, 1, Int>, first: &Tensor<B, 1, Int>| {
-            let rows = if n == 1 { rows } else { rows + first.clone() };
+            let rows = match (n, r) {
+                (1, _) => rows,
+                (_, 1) => rows + first.clone(),
+                _ => rows + first.clone().reshape([n, 1]).expand([n, r]).reshape([m]),
+            };
             rows.reshape([m, 1])
         };
         let global_rows = at(own.clone(), &ix.global);
-        let sliding_rows = at(own.clone().remainder_scalar(ring as i64), &ix.ring);
-        let step = bounded && m == n;
-        let rope = match n {
-            1 if !step => ix.rope.at(own.clone()),
-            _ => ix.rope.each(own.clone()),
+        let ring_rows = own.clone().remainder_scalar(ring as i64);
+        let sliding_rows = at(ring_rows.clone(), &ix.ring);
+        let step = bounded && step;
+        let rope = match (n, r) {
+            (1, _) if !step => ix.rope.at(own.clone()),
+            (_, 1) => ix.rope.each(own.clone()),
+            _ => ix.rope.at(own.clone()).of_sequences(n),
         };
+        let own_rope = rope.clone();
         let rope = match step {
-            true => rope.repeated(self.heads.filled()),
+            true => rope.repeated(self.heads.filled(r) / r),
             false => rope,
         };
         let (global, sliding) = if step {
@@ -466,16 +510,18 @@ impl<B: Backend> ShardedCache<B> {
                 seen: sliding,
             },
             rope,
+            own_rope,
+            ring_rows,
         }
     }
 
     /// The keys queries at `own` do not see, of a global layer's first `len` and of a ring's:
-    /// each query's own mask row, `[1, 1, m, l]` for one sequence's rows, `[n, 1, 1, l]` for a
-    /// token of each.
+    /// each query's own mask row, `[n, 1, r, l]` for `r` rows of each sequence.
     fn marks(&self, ix: &Index<B>, own: Tensor<B, 1, Int>, len: usize) -> [Tensor<B, 4, Bool>; 2] {
         let [m] = own.dims();
         let (n, ring) = (self.batch, self.ring);
-        let shape = |l: usize| if n == 1 { [1, 1, m, l] } else { [n, 1, 1, l] };
+        let r = m / n;
+        let shape = |l: usize| [n, 1, r, l];
         let against = |l: usize| own.clone().reshape([m, 1]).expand([m, l]);
         let global = ix
             .positions
@@ -485,14 +531,17 @@ impl<B: Backend> ShardedCache<B> {
             .expand([m, len])
             .greater(against(len))
             .reshape(shape(len));
-        // The position each ring row holds once this pass has written: `[1, R]` from a chunk's last
-        // row, `[n, R]` from each sequence's own.
-        let lasts = if n == 1 { 1 } else { n };
-        let last = own
-            .clone()
-            .narrow(0, m - lasts, lasts)
-            .reshape([lasts, 1])
-            .expand([lasts, ring]);
+        // The position each ring row holds once this pass has written, from each sequence's last row:
+        // `[1, R]` for a chunk's rows alike, else a row a query.
+        let (lasts, last) = match (n, r) {
+            (1, _) => (1, own.clone().narrow(0, m - 1, 1)),
+            (_, 1) => (n, own.clone()),
+            _ => {
+                let last = own.clone().reshape([n, r]).narrow(1, r - 1, 1);
+                (m, last.expand([n, r]).reshape([m]))
+            }
+        };
+        let last = last.reshape([lasts, 1]).expand([lasts, ring]);
         let rows = ix
             .positions
             .clone()
@@ -535,22 +584,54 @@ impl<B: Backend> ShardedCache<B> {
         cast(zeros.mask_fill(hidden, BOUNDED_MASKED), self.kv)
     }
 
-    /// [`Self::marks`] of a token of each sequence as biases, a row a key and a column a sequence.
+    /// The bias of a global layer's first `len` keys for queries at `own` (`[1, m]`), a column a
+    /// query: [`BOUNDED_MASKED`] for a key after it, else zero. One pass over a table that has it
+    /// all but the queries: positions are whole numbers, so 0 and 1 are the clamp's two answers.
+    /// A key seen adds `-0`, which changes no score.
+    fn later(&self, ix: &Index<B>, own: Tensor<B, 2, Int>, len: usize) -> Tensor<B, 2> {
+        let m = own.dims()[1];
+        let rows = match ix.counted.iter().find(|t| t.dims()[1] == m) {
+            Some(rows) => rows.clone().narrow(0, 0, len),
+            None => {
+                let rows = ix.column.clone().narrow(0, 0, len).expand([len, m]);
+                rows.float().cast(DType::F32)
+            }
+        };
+        // The table on the left: a row broadcast is read where it lies only on the right.
+        let after = rows - own.float().cast(DType::F32);
+        cast(after.clamp(0.0, 1.0) * BOUNDED_MASKED, self.kv)
+    }
+
+    /// [`Self::marks`] of a step's rows as biases, a row a key: a column a sequence where each has one
+    /// row, else a column a row of a tile of its queries, which [`ShardLayer::attention_part`] lays
+    /// `r` to a head.
     fn step_biases(&self, ix: &Index<B>, own: Tensor<B, 1, Int>, len: usize) -> (Seen<B>, Seen<B>) {
         let n = self.batch;
-        let own = own.reshape([1, n]);
-        let rows = |l: usize| ix.column.clone().narrow(0, 0, l).expand([l, n]);
-        let later = rows(len).greater(own.clone().expand([len, n]));
-        // How long before its sequence's token a ring row was written: seen within the window, and
-        // not before the sequence began.
+        let r = own.dims()[0] / n;
+        let (m, own) = match r {
+            1 => (n, own.reshape([1, n])),
+            _ => {
+                let tiles = own.reshape([n, r]).repeat_dim(1, TILE_ROWS / r);
+                (n * TILE_ROWS, tiles.reshape([1, n * TILE_ROWS]))
+            }
+        };
+        let later = self.later(ix, own.clone(), len);
+        let rows = |l: usize| ix.column.clone().narrow(0, 0, l).expand([l, m]);
+        // How long before a query a ring row was written: seen within the window, and not before the
+        // sequence began. What the step's later rows wrote is a ring less a few rows old, which no
+        // window reaches ([`ShardedGlimmer::step`]'s check).
         let ring = self.ring;
         let age = self.ages(own.clone(), rows(ring));
-        let oldest = own.clamp_max(self.window as i64 - 1).expand([ring, n]);
-        let seen = |hidden| Seen::Stepped {
-            bias: self.bias(hidden),
-            fill: ix.fill.clone(),
+        let oldest = own.clamp_max(self.window as i64 - 1).expand([ring, m]);
+        let fill = ix.fills.iter().find(|f| f.0 == r).map(|f| f.1.clone());
+        let seen = |bias| Seen::Stepped {
+            bias: match r {
+                1 => BoundedBias::Sequence(bias),
+                _ => BoundedBias::Tile(bias),
+            },
+            fill: fill.clone(),
         };
-        (seen(later), seen(age.greater(oldest)))
+        (seen(later), seen(self.bias(age.greater(oldest))))
     }
 
     /// [`Self::marks`] of a chunk as biases, a row a key. A global layer's cache admits what came
@@ -678,9 +759,10 @@ struct Heads {
 }
 
 impl Heads {
-    /// The rows a step lays each key/value head's queries and its key along: whole tiles.
-    fn filled(self) -> usize {
-        (self.q / self.kv + 1).next_multiple_of(32)
+    /// The rows a step of `r` tokens a sequence lays each key/value head's queries and its keys along,
+    /// `r` a head: whole tiles.
+    fn filled(self, r: usize) -> usize {
+        ((self.q / self.kv + 1) * r).next_multiple_of(TILE_ROWS)
     }
 }
 
@@ -704,13 +786,28 @@ impl<B: Backend> ShardLayer<B> {
         let projected = product(h, &self.qkvg);
         let [qk, v, gate] = split(projected, [(qh + kv) * d, kv * d, qh * d]);
         if let Seen::Stepped { bias, fill } = &access.seen {
-            // Each key/value head's queries, then its key, a row each of whole tiles: normed and
-            // turned together, and one block of queries.
+            // Each key/value head's queries, then its keys, a row each of whole tiles, a head's `t`
+            // together: normed and turned together, and one block of queries.
             let groups = qh / kv;
             let [q, k] = split(qk, [qh * d, kv * d]);
-            let mut rows = vec![q.reshape([n, kv, groups, d]), k.reshape([n, kv, 1, d])];
+            // `[n, t, h d]` as `[n, h, t, d]`, and back.
+            let apart = |x: Tensor<B, 3>, h: usize| match t {
+                1 => x.reshape([n, h, 1, d]),
+                _ => x.reshape([n, t, h, d]).swap_dims(1, 2),
+            };
+            let beside = |x: Tensor<B, 4>, h: usize| match t {
+                1 => x.reshape([n, 1, h * d]),
+                _ => x
+                    .reshape([n, h, t, d])
+                    .swap_dims(1, 2)
+                    .reshape([n, t, h * d]),
+            };
+            let mut rows = vec![
+                apart(q, qh).reshape([n, kv, groups * t, d]),
+                apart(k, kv).reshape([n, kv, t, d]),
+            ];
             rows.extend(fill.clone());
-            let filled = heads.filled();
+            let filled = heads.filled(t);
             let rows = Tensor::cat(rows, 2).reshape([n * kv, filled, d]);
             let rows = shard.head_norm.forward(rows, DType::F32);
             let rows = rows.reshape([n, kv, filled, d]);
@@ -718,15 +815,15 @@ impl<B: Backend> ShardLayer<B> {
                 Some(rope) => rope.apply(rows),
                 None => rows,
             };
-            let k = rows.clone().narrow(2, groups, 1).reshape([n, 1, kv * d]);
+            let k = beside(rows.clone().narrow(2, groups * t, t), kv);
             let new = [
                 access.write(cache_k, cast(k, kv_dtype)),
                 access.write(cache_v, cast(v, kv_dtype)),
             ];
             let [k, v] = new.clone().map(|x| access.read(x, d));
-            let bias = Some(BoundedBias::Sequence(bias.clone()));
+            let bias = Some(bias.clone());
             let context = bounded(rows, &[BoundedKeys { k, v, bias }], shard.q_scale);
-            let context = context.narrow(2, 0, groups).reshape([n, 1, qh * d]);
+            let context = beside(context.narrow(2, 0, groups * t), qh);
             let context = cast(context * sigmoid(gate), operand);
             return (product_as(context, &self.o, operand), new);
         }
@@ -775,15 +872,25 @@ impl<B: Backend> ShardLayer<B> {
 
     /// The shard's part of the MLP's output for the normed stream `h`.
     fn mlp_part(&self, h: Tensor<B, 3>, operand: DType) -> Tensor<B, 3> {
-        let gate_up = product(h, &self.gate_up);
-        let ff = gate_up.dims()[2] / 2;
-        let [gate, up] = split(gate_up, [ff, ff]);
-        let hidden = (operand != DType::F32)
-            .then(|| burn_tt::silu_mul_as(&gate, &up, operand))
-            .flatten()
-            .unwrap_or_else(|| cast(silu(gate) * up, operand));
-        product_as(hidden, &self.down, operand)
+        swiglu(h, &self.gate_up, &self.down, operand)
     }
+}
+
+/// `(silu(h gate) * h up) down`, the products' operand and the last one's result `operand`.
+fn swiglu<B: Backend>(
+    h: Tensor<B, 3>,
+    gate_up: &Tensor<B, 2>,
+    down: &Tensor<B, 2>,
+    operand: DType,
+) -> Tensor<B, 3> {
+    let gate_up = product(h, gate_up);
+    let ff = gate_up.dims()[2] / 2;
+    let [gate, up] = split(gate_up, [ff, ff]);
+    let hidden = (operand != DType::F32)
+        .then(|| burn_tt::silu_mul_as(&gate, &up, operand))
+        .flatten()
+        .unwrap_or_else(|| cast(silu(gate) * up, operand));
+    product_as(hidden, down, operand)
 }
 
 /// Attention over bounded scores: the card's op, or its composition.
@@ -794,7 +901,7 @@ fn bounded<B: Backend>(q: Tensor<B, 4>, keys: &[BoundedKeys<B>], scale: f32) -> 
 }
 
 /// Attention scaled by 1 over keys and values as the cache holds them: `q` `[n, h, t, d]`, each
-/// key/value head's query heads together, `mask` `[1, 1, t, l]` or `[n, 1, 1, l]`.
+/// key/value head's query heads together, `mask` `[n, 1, t, l]`.
 fn attend<B: Backend>(
     q: Tensor<B, 4>,
     keys: Tensor<B, 4>,
@@ -918,6 +1025,7 @@ impl<B: Backend> ShardedGlimmer<B> {
             operand: storage.operand,
             kv: storage.kv,
             bounded: None,
+            draft: None,
             files: weights.files(),
         }
     }
@@ -930,14 +1038,15 @@ impl<B: Backend> ShardedGlimmer<B> {
     pub fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity> {
         (!self.files.is_empty()).then(|| burn_tt::snapshot::Identity {
             model: format!(
-                "Glimmer {:?} {} {} {} {:?} {:?} {:?}",
+                "Glimmer {:?} {} {} {} {:?} {:?} {:?} {:?}",
                 self.config,
                 self.depth(),
                 self.shards.len(),
                 self.of,
                 self.operand,
                 self.kv,
-                self.bounded
+                self.bounded,
+                self.draft_config()
             ),
             files: self.files.clone(),
         })
@@ -957,6 +1066,13 @@ impl<B: Backend> ShardedGlimmer<B> {
         self.shards.iter().map(|s| s.device.clone()).collect()
     }
 
+    /// The most positions before a row that a ring keeps for it: the sliding layers' window, or the
+    /// draft's.
+    fn window(&self) -> usize {
+        let draft = self.draft.as_ref().map_or(0, |d| d.config.window);
+        self.config.sliding_window.max(draft)
+    }
+
     fn heads(&self) -> Heads {
         Heads {
             q: self.config.heads / self.of,
@@ -968,7 +1084,11 @@ impl<B: Backend> ShardedGlimmer<B> {
     /// An empty cache of `max_len` positions for each of `batch` sequences, written by steps and by
     /// chunks of up to `chunk` rows.
     pub fn cache(&self, max_len: usize, batch: usize, chunk: usize) -> ShardedCache<B> {
-        self.cache_of(max_len, batch, self.config.ring(chunk))
+        let config = GlimmerConfig {
+            sliding_window: self.window(),
+            ..self.config
+        };
+        self.cache_of(max_len, batch, config.ring(chunk))
     }
 
     fn cache_of(&self, max_len: usize, batch: usize, ring: usize) -> ShardedCache<B> {
@@ -976,7 +1096,6 @@ impl<B: Backend> ShardedGlimmer<B> {
         assert!(batch >= 1 && (1..=LongRope::<B>::MAX_LEN).contains(&max_len));
         let heads = self.heads();
         let width = heads.kv * cfg.head_dim;
-        let fill = heads.filled() - heads.q / heads.kv - 1;
         let state = self
             .shards
             .iter()
@@ -984,8 +1103,12 @@ impl<B: Backend> ShardedGlimmer<B> {
                 (0..2 * self.depth())
                     .map(|i| {
                         let rows = if cfg.is_global(i / 2) { max_len } else { ring };
-                        Tensor::zeros([batch, 1, rows, width], (&s.device, self.kv))
+                        [batch, 1, rows, width]
                     })
+                    .chain(self.draft.iter().flat_map(|d| {
+                        std::iter::repeat_n(d.ring(batch, ring), 2 * d.config.layers)
+                    }))
+                    .map(|dims| Tensor::zeros(dims, (&s.device, self.kv)))
                     .collect()
             })
             .collect();
@@ -1008,10 +1131,30 @@ impl<B: Backend> ShardedGlimmer<B> {
                     global: starts(max_len),
                     ring: starts(ring),
                     rope: LongRope::new(cfg.head_dim, cfg.rope_theta, &s.device),
-                    fill: (fill > 0).then(|| {
-                        let dims = [batch, heads.kv, fill, heads.d];
-                        Tensor::zeros(dims, (&s.device, DType::F32))
-                    }),
+                    fills: STEP_ROWS
+                        .into_iter()
+                        .filter_map(|r| {
+                            let fill = heads.filled(r) - (heads.q / heads.kv + 1) * r;
+                            let dims = [batch, heads.kv, fill, heads.d];
+                            let zeros = |_| Tensor::zeros(dims, (&s.device, DType::F32));
+                            Some((r, (fill > 0).then_some(()).map(zeros)?))
+                        })
+                        .collect(),
+                    counted: [batch, batch * TILE_ROWS]
+                        .into_iter()
+                        .take(1 + self.draft.is_some() as usize)
+                        .map(|columns| {
+                            let rows = 0..longest as usize;
+                            let rows = rows.flat_map(|i| std::iter::repeat_n(i as f32, columns));
+                            let dims = [longest as usize, columns];
+                            let data = TensorData::new(rows.collect::<Vec<_>>(), dims);
+                            Tensor::from_data(data, (&s.device, DType::F32))
+                        })
+                        .collect(),
+                    draft: self
+                        .draft
+                        .as_ref()
+                        .map(|d| DraftIndex::new(d, batch, ring, &s.device)),
                 }
             })
             .collect();
@@ -1075,6 +1218,17 @@ impl<B: Backend> ShardedGlimmer<B> {
         all.map(|p| Tensor::cat(p, 2)).collect()
     }
 
+    /// The token table's rows of `tokens[c]` (the same ids `[n, t]` on each shard), whole on each.
+    fn embedded(&self, tokens: &[Tensor<B, 2, Int>]) -> Vec<Tensor<B, 3>> {
+        let rows = self.shards.iter().zip(tokens).map(|(s, t)| {
+            let [n, c] = t.dims();
+            let width = s.table.dims()[1];
+            let rows = s.table.clone().select(0, t.clone().reshape([n * c]));
+            rows.reshape([n, c, width])
+        });
+        self.gather(rows.collect())
+    }
+
     /// `tokens[c]` (the same ids `[n, t]` on each shard) through every layer, reading `cache` by
     /// each shard's pass: the streams `[n, t, hidden]` and the new state.
     fn layers(
@@ -1085,19 +1239,8 @@ impl<B: Backend> ShardedGlimmer<B> {
     ) -> (Vec<Tensor<B, 3>>, Vec<Vec<Tensor<B, 4>>>) {
         let cfg = &self.config;
         let heads = self.heads();
-        let rows = self
-            .shards
-            .iter()
-            .zip(tokens)
-            .map(|(s, t)| {
-                let [n, c] = t.dims();
-                let width = s.table.dims()[1];
-                let rows = s.table.clone().select(0, t.clone().reshape([n * c]));
-                rows.reshape([n, c, width])
-            })
-            .collect();
         let mut xs: Vec<Stream<B>> = self
-            .gather(rows)
+            .embedded(tokens)
             .into_iter()
             .zip(&self.shards)
             .map(|(x, s)| Stream {
@@ -1106,6 +1249,8 @@ impl<B: Backend> ShardedGlimmer<B> {
             })
             .collect();
         let mut state: Vec<Vec<Tensor<B, 4>>> = vec![Vec::new(); self.shards.len()];
+        let taps = self.draft.as_ref().map_or(&[][..], |d| d.config.taps);
+        let mut tapped: Vec<Vec<Tensor<B, 3>>> = vec![Vec::new(); self.shards.len()];
         for l in 0..self.depth() {
             let mut parts = Vec::with_capacity(self.shards.len());
             for (s, shard) in self.shards.iter().enumerate() {
@@ -1147,7 +1292,16 @@ impl<B: Backend> ShardedGlimmer<B> {
                 |s| &s.layers[l].output_norm,
                 |s| s.layers.get(l + 1).map(|next| &next.input_norm),
             );
+            for _ in taps.iter().filter(|&&tap| tap == l) {
+                for (tapped, stream) in tapped.iter_mut().zip(&xs) {
+                    tapped.push(stream.x.clone());
+                }
+            }
         }
+        for (new, old) in state.iter_mut().zip(&cache.state) {
+            new.extend_from_slice(&old[2 * self.depth()..]);
+        }
+        let state = self.committed(tapped, passes, cache, state);
         (xs.into_iter().map(|s| s.x).collect(), state)
     }
 
@@ -1197,7 +1351,7 @@ impl<B: Backend> ShardedGlimmer<B> {
         self.check(tokens, cache, [1, c]);
         assert_eq!(cache.batch, 1, "a chunk is one sequence's");
         assert!(
-            c <= len && self.config.sliding_window - 1 + c <= cache.ring,
+            c <= len && self.window() - 1 + c <= cache.ring,
             "a chunk of {c} rows over {len} positions and a ring of {}",
             cache.ring
         );
@@ -1206,7 +1360,7 @@ impl<B: Backend> ShardedGlimmer<B> {
                 let rows = cache.index[s].positions.clone().narrow(0, 0, c);
                 let own = start[s].clone().expand([c]) + rows;
                 let whole = c >= BOUNDED_ROWS && c % 32 == 0;
-                cache.pass(s, own, len, self.bounded(s, whole))
+                cache.pass(s, own, len, self.bounded(s, whole), false)
             })
             .collect();
         let (xs, state) = self.layers(tokens, &passes, cache);
@@ -1223,9 +1377,10 @@ impl<B: Backend> ShardedGlimmer<B> {
         (self.logits(rows), state)
     }
 
-    /// One token of each sequence (`[n, 1]`) at its own position (`[n]`), attending in the global
-    /// layers to the first `len` positions (every position below `len`): each shard's logits
-    /// ([`Self::logits`]), `[n, vocab / of]`, and the new state.
+    /// `r` consecutive tokens of each sequence (`[n, r]`, `r` of [`STEP_ROWS`]) from its own position on
+    /// (`[n]`), attending in the global layers to the first `len` positions (every position below
+    /// `len`): each shard's logits after each token ([`Self::logits`]), `[n r, vocab / of]`, a
+    /// sequence's together, and the new state.
     pub fn step(
         &self,
         tokens: &[Tensor<B, 2, Int>],
@@ -1234,19 +1389,63 @@ impl<B: Backend> ShardedGlimmer<B> {
         cache: &ShardedCache<B>,
     ) -> (Vec<Tensor<B, 2>>, Vec<Vec<Tensor<B, 4>>>) {
         let n = cache.batch;
-        self.check(tokens, cache, [n, 1]);
-        let passes: Vec<Pass<B>> = (0..self.shards.len())
-            .map(|s| cache.pass(s, positions[s].clone(), len, self.bounded(s, true)))
-            .collect();
-        let (xs, state) = self.layers(tokens, &passes, cache);
+        let r = tokens[0].dims()[1];
+        self.check(tokens, cache, [n, r]);
+        assert!(
+            STEP_ROWS.contains(&r) && self.window() - 1 + r <= cache.ring,
+            "a step of {r} rows a sequence over a ring of {}",
+            cache.ring
+        );
+        let (_, passes) = self.step_passes(positions, r, len, cache);
+        self.stepped(tokens, &passes, cache)
+    }
+
+    /// Each shard's positions of a step's rows, `[n r]`, and its pass of them.
+    #[allow(clippy::type_complexity)]
+    fn step_passes(
+        &self,
+        positions: &[Tensor<B, 1, Int>],
+        r: usize,
+        len: usize,
+        cache: &ShardedCache<B>,
+    ) -> (Vec<Tensor<B, 1, Int>>, Vec<Pass<B>>) {
+        let n = cache.batch;
+        (0..self.shards.len())
+            .map(|s| {
+                let own = match r {
+                    1 => positions[s].clone(),
+                    _ => {
+                        let rows = cache.index[s].positions.clone().narrow(0, 0, r);
+                        let first = positions[s].clone().reshape([n, 1]).expand([n, r]);
+                        (first + rows.reshape([1, r]).expand([n, r])).reshape([n * r])
+                    }
+                };
+                let pass = cache.pass(s, own.clone(), len, self.bounded(s, true), true);
+                (own, pass)
+            })
+            .unzip()
+    }
+
+    /// [`Self::step`] by its passes.
+    fn stepped(
+        &self,
+        tokens: &[Tensor<B, 2, Int>],
+        passes: &[Pass<B>],
+        cache: &ShardedCache<B>,
+    ) -> (Vec<Tensor<B, 2>>, Vec<Vec<Tensor<B, 4>>>) {
+        let [n, r] = tokens[0].dims();
+        let (xs, state) = self.layers(tokens, passes, cache);
         let hidden = self.config.hidden;
-        let rows = xs.into_iter().map(|x| x.reshape([1, n, hidden])).collect();
+        let rows = xs
+            .into_iter()
+            .map(|x| x.reshape([1, n * r, hidden]))
+            .collect();
         (self.logits(rows), state)
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::super::tests::{ids, model, TINY};
     use super::super::Glimmer;
     use super::*;
@@ -1305,7 +1504,7 @@ mod tests {
         }
     }
 
-    fn sharded(model: &Glimmer<Flex>, shards: usize) -> ShardedGlimmer<Flex> {
+    pub(crate) fn sharded(model: &Glimmer<Flex>, shards: usize) -> ShardedGlimmer<Flex> {
         let same = |s: Arc<dyn RowSource>, d: &FlexDevice| f32s(&*s, d);
         let storage = Storage {
             matrix: &same,
@@ -1324,12 +1523,12 @@ mod tests {
         )
     }
 
-    fn at(x: &[i64]) -> Tensor<Flex, 1, Int> {
+    pub(crate) fn at(x: &[i64]) -> Tensor<Flex, 1, Int> {
         Tensor::from_data(x, &FlexDevice)
     }
 
     /// The shards' logits side by side; a lone shard's are taken for every shard's.
-    fn joined(m: &ShardedGlimmer<Flex>, mut parts: Vec<Tensor<Flex, 2>>) -> Vec<f32> {
+    pub(crate) fn joined(m: &ShardedGlimmer<Flex>, mut parts: Vec<Tensor<Flex, 2>>) -> Vec<f32> {
         while parts.len() < m.of {
             parts.push(parts[0].clone());
         }
@@ -1342,7 +1541,7 @@ mod tests {
 
     /// `prompt` in chunks of `c`, the last padded with a token of its own, then `forced` a token a
     /// step: the logits after the prompt and after each forced token.
-    fn run(
+    pub(crate) fn run(
         m: &ShardedGlimmer<Flex>,
         cache: &mut ShardedCache<Flex>,
         prompt: &[i32],
@@ -1532,6 +1731,72 @@ mod tests {
             assert!(d < SAME, "{d}");
             let d = batched([1, 0, 2]);
             assert!(d > OTHER, "{d}");
+        }
+    }
+
+    /// A step of four tokens a sequence gives after each the logits its own step gives, on one shard
+    /// and two, by both attentions, over rings that wrap; and tokens refused leave nothing behind: the
+    /// next step starts at the first of them, over their rows. The control keeps one refused token.
+    #[test]
+    fn a_step_of_drafted_tokens_is_a_step_each_and_refused_ones_leave_nothing() {
+        let eager = model(&TINY);
+        for (shards, bounded) in [(1, false), (2, false), (1, true), (2, true)] {
+            let mut m = sharded(&eager, shards);
+            m.bounded = Some(bounded);
+            let prompts = [tokens(3, 1), tokens(17, 2), tokens(9, 4)];
+            let forced = tokens(14, 8);
+            let (mut alone, mut caches) = (Vec::new(), Vec::new());
+            for p in &prompts {
+                let mut cache = m.cache_of(36, 1, 6);
+                run(&m, &mut cache, p, &[], 4);
+                caches.push(cache.clone());
+                let all = run(&m, &mut cache.clone(), p, &forced, 4);
+                alone.push(all[1..].to_vec());
+            }
+            // Each pass's tokens right (its `kept` first) and then others, the next going on after `on`.
+            let drafted = |passes: [(usize, usize); 4]| {
+                let mut cache = m.cache_of(36, 3, 6);
+                let side_by_side = |s: usize| {
+                    let each = |i: usize| caches.iter().map(move |c| c.state[s][i].clone());
+                    (0..2 * TINY.layers)
+                        .map(|i| Tensor::cat(each(i).collect(), 0))
+                        .collect()
+                };
+                cache.set_state((0..shards).map(side_by_side).collect());
+                let (mut worst, mut at_token) = (0f32, 0);
+                for (kept, on) in passes {
+                    let row: Vec<i32> = (0..4)
+                        .map(|i| match i < kept {
+                            true => forced[at_token + i],
+                            false => (forced[at_token + i] + 7) % 61,
+                        })
+                        .collect();
+                    let tokens = ids(&row.repeat(3)).reshape([3, 4]);
+                    let first: Vec<i64> = prompts
+                        .iter()
+                        .map(|p| (p.len() + at_token) as i64)
+                        .collect();
+                    let (logits, state) =
+                        m.step(&vec![tokens; shards], &vec![at(&first); shards], 36, &cache);
+                    cache.set_state(state);
+                    let got = joined(&m, logits);
+                    assert_eq!(got.len(), 12 * TINY.vocab);
+                    for (rows, want) in got.chunks(4 * TINY.vocab).zip(&alone) {
+                        for (i, row) in rows.chunks(TINY.vocab).take(kept).enumerate() {
+                            let d = row.iter().zip(&want[at_token + i]);
+                            let d = d.map(|(x, y)| (x - y).abs());
+                            worst = d.fold(worst, f32::max);
+                        }
+                    }
+                    at_token += on;
+                }
+                worst
+            };
+            let d = drafted([(2, 2), (1, 1), (4, 4), (3, 3)]);
+            eprintln!("{shards} shards, bounded {bounded}, drafted: {d:e}");
+            assert!(d < SAME, "{d}");
+            let d = drafted([(2, 3), (1, 1), (4, 4), (3, 3)]);
+            assert!(d > OTHER, "a refused token kept: {d}");
         }
     }
 }

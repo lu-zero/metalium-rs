@@ -1,7 +1,7 @@
 //! Muse Glimmer's chunks and steps captured once and replayed ([`Traced`]): a prompt prefilled a
 //! chunk a replay into one staging cache, and a token of each of several sequences a step.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use burn::tensor::TensorMetadata;
 use burn::tensor::{DType, Int, Tensor, TensorData, TensorPrimitive};
@@ -10,12 +10,13 @@ use burn_tt::snapshot::Point;
 use burn_tt::{InputPayload, OutputPayload, SharedStateTraces, TtBackend, TtDevice, TtTensor};
 use rayon::prelude::*;
 
-use super::sharded::{Link, ShardedCache, ShardedGlimmer};
+use super::sharded::{Link, ShardedCache, ShardedGlimmer, STEP_ROWS};
 use crate::generate::{
     check_sampler, choose_allowed, chunk_inputs, clear_unprotected_programs, float, greedy, input,
     try_read, with_chunk_reuse, Choices, Chunk, Draws, GenerateError, Key, Sampler, TracedBackend,
 };
 use crate::saved::{Host, PageShapes};
+use crate::speculative::{accept, Rounds};
 
 /// How the model's products run on a card: the two phases that take all of a BFP8 weight and all of a
 /// BF16 activation but its last bit (the model's README has the agreement it is held to).
@@ -41,6 +42,12 @@ pub struct Plan {
     /// The lengths the global layers attend to: a pass takes the shortest that holds its
     /// positions, the longest being `max_len`.
     pub lens: Vec<usize>,
+    /// The tokens a slot of the passes that check drafted ones ([`Traced::check`]), of
+    /// [`STEP_ROWS`]; none where nothing drafts.
+    pub checks: Vec<usize>,
+    /// The tokens a slot of the rounds a model with a draft takes ([`Traced::round`]), of
+    /// [`STEP_ROWS`]. With any, the plan has no steps: a round does what a step does and drafts.
+    pub rounds: Vec<usize>,
 }
 
 impl Plan {
@@ -64,6 +71,8 @@ impl Plan {
             slots,
             chunks: chunks.to_vec(),
             lens,
+            checks: Vec::new(),
+            rounds: Vec::new(),
         }
     }
 
@@ -125,7 +134,12 @@ impl Plan {
             && !self.chunks.is_empty()
             && self.chunks.iter().all(|&c| whole(c) && c <= self.max_len)
             && self.lens.iter().all(|&l| whole(l) && l <= self.max_len)
-            && self.lens.contains(&self.max_len);
+            && self.lens.contains(&self.max_len)
+            && self
+                .checks
+                .iter()
+                .chain(&self.rounds)
+                .all(|r| *r > 1 && STEP_ROWS.contains(r));
         ok.then_some(())
             .ok_or_else(|| GenerateError::Refused(format!("{self:?}")))
     }
@@ -360,6 +374,10 @@ pub struct Traced<'m, B: TracedBackend> {
     host: RefCell<Option<Host>>,
     /// The last pass, where it chose.
     chose: RefCell<Option<Chose>>,
+    /// The rounds of slots that had a request, so far.
+    rounds: Cell<Rounds>,
+    /// [`Self::taken`].
+    taken: Vec<(String, u64)>,
 }
 
 /// The staging cache's sequence: its tokens, and the position its rings were written up to, padding
@@ -374,7 +392,8 @@ struct Staged {
 struct Chose {
     set: usize,
     key: Key,
-    /// The position each of its rows fed: a slot's each for a step, one for a chunk.
+    /// The position each of its rows fed: a slot's each for a step, as many a slot for a round, one for a
+    /// chunk.
     positions: Vec<usize>,
 }
 
@@ -417,6 +436,11 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
     /// Capture every pass `plan` names, under the performance contract.
     pub fn new(model: &'m ShardedGlimmer<B>, plan: &Plan) -> Result<Self, GenerateError> {
         plan.check()?;
+        if !plan.rounds.is_empty() && model.draft_config().is_none() {
+            return Err(GenerateError::Refused(
+                "rounds of a model without a draft".into(),
+            ));
+        }
         burn_tt::with_numerics(burn_tt::Numerics::Performance, || {
             let devices = model.devices();
             let landed = |what: &str| -> Result<(), GenerateError> {
@@ -456,10 +480,17 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
 
     /// Set `i`'s traces.
     fn keys(plan: &Plan, i: usize) -> Vec<Key> {
-        let steps = plan.lens.iter().map(|&len| Key::Step(len));
-        let steps = steps.filter(|_| i + 1 == Self::sets_of(plan));
+        let passes = plan.lens.iter().flat_map(|&len| {
+            let step = plan.rounds.is_empty().then_some(Key::Step(len));
+            let rounds = plan.rounds.iter();
+            let rounds = rounds.map(move |&rows| Key::DraftRound { rows, len });
+            let checks = plan.checks.iter();
+            let checks = checks.map(move |&rows| Key::Check { rows, len });
+            step.into_iter().chain(rounds).chain(checks)
+        });
+        let passes = passes.filter(|_| i + 1 == Self::sets_of(plan));
         let chunks = plan.chunk_keys().map(|(c, len)| Key::Chunk { c, len });
-        steps.chain(chunks.filter(|_| i == 0)).collect()
+        passes.chain(chunks.filter(|_| i == 0)).collect()
     }
 
     /// The names in a snapshot of every trace of a build.
@@ -499,7 +530,8 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
     ) -> Result<Option<Self>, GenerateError> {
         let (n, cards) = (Self::sets_of(plan), devices.len());
         let groups = n + usize::from(plan.slots > 1);
-        let each = 2 * model.depth();
+        let drafts = model.draft_config().map_or(0, |d| d.layers);
+        let each = 2 * (model.depth() + drafts);
         if kept.tensors.len() != groups * cards * each {
             return Ok(None);
         }
@@ -529,6 +561,8 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             fed: RefCell::new(vec![Vec::new(); plan.slots]),
             host: RefCell::default(),
             chose: RefCell::default(),
+            rounds: Cell::default(),
+            taken: Vec::new(),
         }))
     }
 
@@ -552,7 +586,29 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             for y in y.into_iter().chain(stepped) {
                 let _ = y.into_data();
             }
+            for &rows in &plan.checks {
+                let tokens = on_each::<B, 2>(vec![0; slots * rows], [slots, rows], &devices).0;
+                let (y, _) = model.step(&tokens, &positions, c, &model.cache(c, slots, c));
+                for y in y {
+                    let _ = y.into_data();
+                }
+            }
+            for &rows in &plan.rounds {
+                let last = on_each::<B, 1>(vec![0; slots], [slots], &devices).0;
+                let cache = model.cache(c, slots, c);
+                for y in model.round(&last, &positions, rows, c, &cache).logits {
+                    let _ = y.into_data();
+                }
+            }
         }
+        // What is left where the engine says so (not a simulator's).
+        let free = || burn_tt::gddr_free_bytes(devices[0]).map_or(0, |(_, all)| all);
+        let (mut left, mut taken) = (free(), Vec::new());
+        let mut took = |what: String| {
+            let now = free();
+            taken.push((what, left.saturating_sub(now)));
+            left = now;
+        };
         let mut caches = vec![model.cache(plan.max_len, 1, largest)];
         if slots > 1 {
             caches.push(model.cache(plan.max_len, slots, largest));
@@ -564,6 +620,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             1 => Vec::new(),
             _ => native_state(caches[1].rings_apart()),
         };
+        took(format!("the caches of {} positions", plan.max_len));
         let mut sets = Vec::new();
         for (i, cache) in caches.iter().enumerate() {
             let mut set = Set::new(&devices, cache)?;
@@ -572,24 +629,53 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             sets.push(set);
         }
         let last = sets.len() - 1;
+        // Before each capture: one whose programs would lie scattered between others' is refused, and
+        // only a lone card's is taken again by itself.
+        let room = || devices.iter().try_for_each(clear_unprotected_programs);
         for &len in &plan.lens {
-            let (tokens, t) = on_each::<B, 2>(vec![0; slots], [slots, 1], &devices);
-            let (positions, p) = on_each::<B, 1>(vec![0; slots], [slots], &devices);
-            sets[last].capture(Key::Step(len), &by_card([t, p]), || {
-                Self::passed(model.step(&tokens, &positions, len, &caches[last]))
-            })?;
+            if plan.rounds.is_empty() {
+                room()?;
+                let (tokens, t) = on_each::<B, 2>(vec![0; slots], [slots, 1], &devices);
+                let (positions, p) = on_each::<B, 1>(vec![0; slots], [slots], &devices);
+                sets[last].capture(Key::Step(len), &by_card([t, p]), || {
+                    Self::passed(model.step(&tokens, &positions, len, &caches[last]))
+                })?;
+                took(format!("{:?}", Key::Step(len)));
+            }
+            for &rows in &plan.rounds {
+                room()?;
+                let (tokens, t) = on_each::<B, 1>(vec![0; slots], [slots], &devices);
+                let (positions, p) = on_each::<B, 1>(vec![0; slots], [slots], &devices);
+                sets[last].capture(Key::DraftRound { rows, len }, &by_card([t, p]), || {
+                    let round = model.round(&tokens, &positions, rows, len, &caches[last]);
+                    let (mut outs, state) = Self::passed((round.logits, round.state));
+                    for (outs, tokens) in outs.iter_mut().zip(round.tokens) {
+                        outs.push(B::int_native(tokens.into_primitive()));
+                    }
+                    (outs, state)
+                })?;
+                took(format!("{:?}", Key::DraftRound { rows, len }));
+            }
+            for &rows in &plan.checks {
+                room()?;
+                let (tokens, t) = on_each::<B, 2>(vec![0; slots * rows], [slots, rows], &devices);
+                let (positions, p) = on_each::<B, 1>(vec![0; slots], [slots], &devices);
+                sets[last].capture(Key::Check { rows, len }, &by_card([t, p]), || {
+                    Self::passed(model.step(&tokens, &positions, len, &caches[last]))
+                })?;
+                took(format!("{:?}", Key::Check { rows, len }));
+            }
         }
         let mut capture_chunks = || {
             for (c, len) in plan.chunk_keys() {
-                for d in &devices {
-                    clear_unprotected_programs(d)?;
-                }
+                room()?;
                 let (tokens, t) = on_each::<B, 2>(vec![0; c], [1, c], &devices);
                 let (start, s) = on_each::<B, 1>(vec![0], [1], &devices);
                 let (end, e) = on_each::<B, 1>(vec![0], [1], &devices);
                 sets[0].capture(Key::Chunk { c, len }, &by_card([t, s, e]), || {
                     Self::passed(model.chunk(&tokens, &start, &end, len, &caches[0]))
                 })?;
+                took(format!("{:?}", Key::Chunk { c, len }));
             }
             Ok(())
         };
@@ -609,6 +695,8 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             fed: RefCell::new(vec![Vec::new(); slots]),
             host: RefCell::default(),
             chose: RefCell::default(),
+            rounds: Cell::default(),
+            taken,
         })
     }
 
@@ -630,6 +718,28 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
 
     pub fn plan(&self) -> &Plan {
         &self.plan
+    }
+
+    /// The first card's GDDR bytes the caches took, then each trace, in the order they were made: a
+    /// trace keeps its lists, its programs and the tensors its replays write.
+    pub fn taken(&self) -> &[(String, u64)] {
+        &self.taken
+    }
+
+    /// Of a lone card's traces, the bytes of [`Self::taken`] that are lists and that are programs.
+    pub fn lists(&self) -> Result<Vec<(String, [u64; 2])>, GenerateError> {
+        let mut all = Vec::new();
+        for set in &self.sets {
+            let Set::One(set) = set else { continue };
+            for (key, units) in set.footprint()?.traces {
+                let units = units.iter().flatten();
+                let bytes = units.fold([0; 2], |[l, p], u| {
+                    [l + u.gddr_bytes, p + u.program_store_bytes]
+                });
+                all.push((format!("{key:?}"), bytes));
+            }
+        }
+        Ok(all)
     }
 
     pub fn devices(&self) -> &[TtDevice] {
@@ -673,11 +783,16 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         check_sampler(sampler)?;
         let chose = self.chose.borrow();
         let of = chose.as_ref().and_then(|of| {
-            let row = match of.key {
-                Key::Step(_) => slot,
-                _ => 0,
+            let rows = match of.key {
+                Key::Chunk { .. } => 0..1,
+                _ => {
+                    let each = of.positions.len() / self.plan.slots;
+                    slot * each..(slot + 1) * each
+                }
             };
-            (of.positions.get(row) == Some(&position)).then_some((of, row))
+            let mut rows = rows.into_iter();
+            let row = rows.find(|&r| of.positions.get(r) == Some(&position))?;
+            Some((of, row))
         });
         let (of, row) = of.ok_or_else(|| {
             GenerateError::Refused(format!(
@@ -738,7 +853,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         cards: Vec<Vec<OutputPayload>>,
         n: usize,
     ) -> Result<Vec<Vec<f32>>, GenerateError> {
-        let part = self.model.config().vocab / self.model.shards();
+        let part = self.part();
         let mut rows = vec![Vec::with_capacity(self.model.config().vocab); n];
         for outs in cards {
             match outs.first() {
@@ -759,9 +874,26 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         cards: Vec<Vec<OutputPayload>>,
         picks: &mut [Option<Pick<'_>>],
     ) -> Result<Vec<i32>, GenerateError> {
+        let of = self.best(cards, picks.len())?;
+        // A row at a time on the host's cores: a draw reads every logit of its row.
+        let rows = picks.par_iter_mut().enumerate().map(|(r, pick)| {
+            pick.as_mut().map_or(of.greedy[r], |(sampler, draws)| {
+                of.choose(r, sampler, draws)
+            })
+        });
+        Ok(rows.collect())
+    }
+
+    /// A card's part of the vocabulary.
+    fn part(&self) -> usize {
+        self.model.config().vocab / self.model.shards()
+    }
+
+    /// Each of `n` rows' first largest token over the cards' parts ([`BEST`]), and the parts of the
+    /// logits where they were read back after them.
+    fn best(&self, cards: Vec<Vec<OutputPayload>>, n: usize) -> Result<Choices, GenerateError> {
         let refused = |what: &str| GenerateError::Refused(format!("a pass's {what}"));
-        let n = picks.len();
-        let part = self.model.config().vocab / self.model.shards();
+        let part = self.part();
         let mut best = vec![(0, f32::NEG_INFINITY); n];
         let mut logits = Vec::new();
         for (card, outs) in cards.into_iter().enumerate() {
@@ -786,18 +918,11 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
                 Some(_) => return Err(refused("logits")),
             }
         }
-        let of = Choices {
+        Ok(Choices {
             greedy: best.into_iter().map(|b| b.0).collect(),
             logits,
             rows: n,
-        };
-        // A row at a time on the host's cores: a draw reads every logit of its row.
-        let rows = picks.par_iter_mut().enumerate().map(|(r, pick)| {
-            pick.as_mut().map_or(of.greedy[r], |(sampler, draws)| {
-                of.choose(r, sampler, draws)
-            })
-        });
-        Ok(rows.collect())
+        })
     }
 
     /// The staging cache's sequence, a prompt of `len` tokens, copied into `slot`, and what of it can be
@@ -905,6 +1030,16 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         self.plan.resumes(self.model.config(), written, common)
     }
 
+    /// The rounds of slots that had a request ([`Self::round`]), and the tokens they chose.
+    pub fn rounds(&self) -> Rounds {
+        self.rounds.get()
+    }
+
+    /// The positions a slot's pass writes: a step's one, or a round's.
+    fn step_rows(&self) -> usize {
+        self.plan.rounds.iter().copied().max().unwrap_or(1)
+    }
+
     /// Where a prompt may start that shares its first `common` tokens with the `held` of `slot`, whose
     /// idle steps were given the position after them: where the slot's own rings allow
     /// ([`Plan::resumes`]), or those its prompt left.
@@ -914,7 +1049,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             self.plan.resumes(config, written, common)
         };
         let prompt = self.prompts[slot].get();
-        of(held + 1, common).max(of(prompt, common.min(prompt)))
+        of(held + self.step_rows(), common).max(of(prompt, common.min(prompt)))
     }
 
     /// `slot`'s sequence of `held` tokens copied into the staging cache for a prompt that starts at
@@ -923,7 +1058,10 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         if self.sets.len() > 1 {
             *self.staged.borrow_mut() = Staged::default();
             let (staged, slots) = (self.sets[0].state(), self.sets[1].state());
-            let own = self.plan.resumes(self.model.config(), held + 1, at) == at;
+            let own = self
+                .plan
+                .resumes(self.model.config(), held + self.step_rows(), at)
+                == at;
             let from_own = |i: usize| own || !self.slides(i);
             copy_block(&slots, slot, &staged, from_own, Way::Out)?;
             if !own {
@@ -944,7 +1082,8 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
 
     /// Whether a cache's `i`th tensor is a sliding layer's.
     fn slides(&self, i: usize) -> bool {
-        !self.model.config().is_global(i / 2)
+        // A draft's layers follow the model's, and theirs are rings too.
+        i / 2 >= self.model.depth() || !self.model.config().is_global(i / 2)
     }
 
     /// One token of each slot at its position: each one's next by its pick, the greedy one where none
@@ -991,6 +1130,113 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         self.rows(outs, self.plan.slots)
     }
 
+    /// The greedy token after each of `tokens`, `r` ([`Plan::checks`]) consecutive ones a slot from its
+    /// position in `positions` on: where the tokens are drafted ones, what the model says to each.
+    /// Those a slot refuses need no undoing: its next pass starts at the first of them. A slot not
+    /// `live` is written to like the others, but the pass attends no further for it.
+    pub fn check(
+        &self,
+        tokens: &[i32],
+        positions: &[usize],
+        live: &[bool],
+    ) -> Result<Vec<i32>, GenerateError> {
+        let r = tokens.len() / self.plan.slots;
+        let lasts = positions.iter().zip(live).filter(|&(_, &live)| live);
+        let furthest = lasts.map(|(&p, _)| p + r - 1).max().unwrap_or(r - 1);
+        let outs = self.run_step(tokens, positions, furthest, &BEST)?;
+        let mut none: Vec<Option<Pick<'_>>> = (0..tokens.len()).map(|_| None).collect();
+        self.choose(outs, &mut none)
+    }
+
+    /// A round of `rows` ([`Plan::rounds`]) tokens a slot after its `last` token, which goes at its
+    /// position: what each writes, by its pick, the greedy tokens where none has any. Each slot's
+    /// tokens are the model's own choices, a draw a token: its drafts as far as the model chooses the
+    /// same, and its choice after them. The logits are a pass of `rows` rows', which round otherwise
+    /// than [`Self::step`]'s one: tokens a few hundredths apart may fall the other way. A slot without a
+    /// pick, where some have one, is idle as a step's is, and writes nothing.
+    ///
+    /// A slot's next round takes the last of its tokens, at the position after the others.
+    pub fn round(
+        &self,
+        rows: usize,
+        last: &[i32],
+        positions: &[usize],
+        picks: &mut [Option<Pick<'_>>],
+    ) -> Result<Vec<Vec<i32>>, GenerateError> {
+        let n = self.plan.slots;
+        if picks.len() != n || last.len() != n {
+            return Err(GenerateError::Refused(format!(
+                "{} picks and {} tokens for {n} slots",
+                picks.len(),
+                last.len()
+            )));
+        }
+        let all = picks.iter().all(Option::is_none);
+        let live: Vec<bool> = picks.iter().map(|p| all || p.is_some()).collect();
+        let lasts = positions.iter().zip(&live).filter(|&(_, &live)| live);
+        let furthest = lasts.map(|(&p, _)| p + rows - 1).max().unwrap_or(rows - 1);
+        let drawn = picks.iter().flatten().any(|p| p.0.draws());
+        let wanted: &[usize] = match drawn {
+            true => &[DRAFTED, BEST[0], BEST[1], LOGITS],
+            false => &[DRAFTED, BEST[0], BEST[1]],
+        };
+        let key = |len| Key::DraftRound { rows, len };
+        let mut outs = self.run(key, rows, last, positions, furthest, wanted)?;
+        let drafted: Vec<OutputPayload> = outs.iter_mut().map(|o| o.remove(0)).collect();
+        // The cards draft each on its own from the same bits.
+        let drafts = match &drafted[..] {
+            [OutputPayload::Bits(first), rest @ ..]
+                if first.len() == n * rows
+                    && rest
+                        .iter()
+                        .all(|o| matches!(o, OutputPayload::Bits(o) if o == first)) =>
+            {
+                first.iter().map(|&t| t as i32).collect::<Vec<_>>()
+            }
+            _ => return Err(GenerateError::Refused("the cards drafted apart".into())),
+        };
+        let of = self.best(outs, n * rows)?;
+        let each = picks.par_iter_mut().zip(live).enumerate();
+        let next: Vec<Vec<i32>> = each
+            .map(|(s, (pick, live))| {
+                if !live {
+                    return Vec::new();
+                }
+                let guesses = &drafts[s * rows + 1..(s + 1) * rows];
+                accept(guesses, |row| match pick {
+                    Some((sampler, draws)) => of.choose(s * rows + row, sampler, draws),
+                    None => of.greedy[s * rows + row],
+                })
+            })
+            .collect();
+        for ((fed, next), &p) in self.fed.borrow_mut().iter_mut().zip(&next).zip(positions) {
+            if let ([kept @ .., _], true) = (&next[..], fed.len() == p + 1) {
+                fed.extend_from_slice(kept);
+            }
+        }
+        let chose = next.iter().filter(|next| !next.is_empty());
+        self.rounds
+            .set(chose.fold(self.rounds.get(), |sum, next| sum.and(next.len())));
+        *self.chose.borrow_mut() = Some(Chose {
+            set: self.sets.len() - 1,
+            key: key(self.plan.len_for(furthest + 1)?),
+            positions: positions.iter().flat_map(|&p| p..p + rows).collect(),
+        });
+        Ok(next)
+    }
+
+    /// [`Self::check`], every slot live, for the logits after each token, the whole vocabulary's.
+    pub fn check_logits(
+        &self,
+        tokens: &[i32],
+        positions: &[usize],
+    ) -> Result<Vec<Vec<f32>>, GenerateError> {
+        let rows = tokens.len() / self.plan.slots;
+        let furthest = positions.iter().copied().max().unwrap_or(0) + rows - 1;
+        let outs = self.run_step(tokens, positions, furthest, &[LOGITS])?;
+        self.rows(outs, tokens.len())
+    }
+
     /// The cards' `wanted` outputs of the shortest step that attends to position `furthest`.
     fn run_step(
         &self,
@@ -999,9 +1245,28 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         furthest: usize,
         wanted: &[usize],
     ) -> Result<Vec<Vec<OutputPayload>>, GenerateError> {
+        let rows = tokens.len() / self.plan.slots;
+        let key = |len| match rows {
+            1 => Key::Step(len),
+            _ => Key::Check { rows, len },
+        };
+        self.run(key, rows, tokens, positions, furthest, wanted)
+    }
+
+    /// The cards' `wanted` outputs of `key`'s trace at the shortest length that attends to position
+    /// `furthest`: of `rows` positions a slot from its own in `positions` on.
+    fn run(
+        &self,
+        key: impl Fn(usize) -> Key,
+        rows: usize,
+        tokens: &[i32],
+        positions: &[usize],
+        furthest: usize,
+        wanted: &[usize],
+    ) -> Result<Vec<Vec<OutputPayload>>, GenerateError> {
         *self.chose.borrow_mut() = None;
         let n = self.plan.slots;
-        if tokens.len() != n || positions.len() != n {
+        if rows == 0 || tokens.is_empty() || tokens.len() % n != 0 || positions.len() != n {
             return Err(GenerateError::Refused(format!(
                 "{} tokens at {} positions for {n} slots",
                 tokens.len(),
@@ -1009,7 +1274,11 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             )));
         }
         // An idle slot's position too must be a row of its own cache.
-        if let Some(&p) = positions.iter().find(|&&p| p >= self.plan.max_len) {
+        if let Some(p) = positions
+            .iter()
+            .map(|p| p + rows - 1)
+            .find(|&p| p >= self.plan.max_len)
+        {
             return Err(GenerateError::Capacity {
                 needed: p + 1,
                 max_len: self.plan.max_len,
@@ -1021,15 +1290,16 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
             bits(tokens.iter().map(|&t| t as u32).collect()),
             bits(positions.iter().map(|&p| p as u32).collect()),
         ];
-        for ((fed, &token), &p) in self.fed.borrow_mut().iter_mut().zip(tokens).zip(positions) {
+        let each = tokens.chunks(tokens.len() / n);
+        for ((fed, tokens), &p) in self.fed.borrow_mut().iter_mut().zip(each).zip(positions) {
             // Past a gap the rows are another sequence's.
             if p <= fed.len() {
                 fed.truncate(p);
-                fed.push(token);
+                fed.extend_from_slice(tokens);
             }
         }
         let set = &self.sets[self.sets.len() - 1];
-        set.replay(Key::Step(len), inputs, wanted)
+        set.replay(key(len), inputs, wanted)
     }
 }
 
@@ -1039,6 +1309,8 @@ pub type Pick<'a> = (&'a Sampler, &'a mut Draws);
 /// A pass's outputs on each card ([`Traced::passed`]).
 const LOGITS: usize = 0;
 const BEST: [usize; 2] = [1, 2];
+/// A round's tokens, each slot's last and its drafts.
+const DRAFTED: usize = 3;
 
 /// The outputs `picks` choose from: the logits only where one draws.
 fn outputs(picks: &[Option<Pick<'_>>]) -> &'static [usize] {

@@ -881,6 +881,16 @@ pub trait Engine {
     fn top_k_ids(&mut self, _a: BufferId, _k: usize) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// Each row's 16 largest elements, best first, then their indices, `[rows, 32]` F32, left on the
+    /// device; with `of_pairs` the best of such results side by side
+    /// (`tt_kernels::session::Session::top_k_pairs`).
+    fn top_k_pairs(
+        &mut self,
+        _a: BufferId,
+        _of_pairs: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// The columns each row of `a` leaves out keeping its `k` best of its first `limits[r]`, a Bool
     /// `[rows, cols]` left on the device (`tt_kernels::session::Session::leave_out`).
     fn leave_out(
@@ -3817,6 +3827,17 @@ impl DramBuffers {
         Ok(self.insert(c))
     }
 
+    pub fn top_k_pairs<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        of_pairs: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let ta = self.get(a)?.clone();
+        let c = s.top_k_pairs(&ta, of_pairs).map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
     pub fn leave_out<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -6044,6 +6065,23 @@ pub(crate) fn top_k_ids(
     )
 }
 
+/// Each row's 16 largest elements with their indices on the device, `[rows, 32]`, or the best of
+/// such pairs, without waiting (`Engine::top_k_pairs`).
+pub(crate) fn top_k_pairs(
+    device: TtDevice,
+    a: BufferId,
+    rows: usize,
+    of_pairs: bool,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "top_k_pairs",
+        device,
+        [rows, 32],
+        move || format!("top-16 pairs of {rows} rows"),
+        move |engine, ids| engine.top_k_pairs(ids.get(a)?, of_pairs),
+    )
+}
+
 /// The columns each row of `a` (`[rows, cols]`) leaves out on the device, without waiting
 /// (`Engine::leave_out`).
 pub(crate) fn leave_out(
@@ -8089,6 +8127,14 @@ where
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.top_k_ids(&mut *self.session, a, k)
     }
+    fn top_k_pairs(
+        &mut self,
+        a: BufferId,
+        of_pairs: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.top_k_pairs(&mut *self.session, a, of_pairs)
+    }
     fn leave_out(
         &mut self,
         a: BufferId,
@@ -9951,6 +9997,14 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     fn top_k_ids(&mut self, a: BufferId, k: usize) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
         bufs.top_k_ids(self.fabric.chips[0].session(), a, k)
+    }
+    fn top_k_pairs(
+        &mut self,
+        a: BufferId,
+        of_pairs: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.top_k_pairs(self.fabric.chips[0].session(), a, of_pairs)
     }
     fn leave_out(
         &mut self,

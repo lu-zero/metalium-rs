@@ -24,6 +24,10 @@
 //!   the host's: 2, 5 and 32 rows, each row a different one of the cases above, and rows wide
 //!   enough to fold in levels.
 //!
+//! - **Any number of short rows at once** (a draft's candidate pairs, `[n k, k]`): past 32 rows, of
+//!   at most 1,024 columns, one op with a job a tile row, the last one ragged or not; longer ones a
+//!   tile row at a time (a check of 64 rows of logits).
+//!
 //! Negative controls: the same rows with the first maximum moved by one give the other index; the
 //! larger of two values on either side of a level's boundary, swapped, gives the other index; two
 //! rows of a batch swapped give each other's indices.
@@ -229,8 +233,20 @@ fn batched(rows: &[Vec<f32>], d: &burn_tt::TtDevice) -> Tensor<TtBackend, 2> {
 #[test]
 fn a_batch_s_argmax_is_each_row_s() {
     with_device(config(), |d| {
-        for cols in [100usize, 3000, 4096] {
-            for n in [2usize, 5, 32] {
+        let tall = [
+            (16usize, 512usize),
+            (16, 40),
+            (100, 70),
+            (1024, 33),
+            (3000, 70),
+        ];
+        for cols in [100usize, 3000, 4096, 0] {
+            // One tile row of long rows, then more rows of short ones.
+            let shapes = match cols {
+                0 => tall.to_vec(),
+                _ => [2usize, 5, 32].map(|n| (cols, n)).to_vec(),
+            };
+            for (cols, n) in shapes {
                 let rows = batch(n, cols);
                 let x = batched(&rows, &d);
                 let want: Vec<usize> = rows.iter().map(|v| select::host(v)).collect();

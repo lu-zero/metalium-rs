@@ -4613,6 +4613,13 @@ where
     fn top_k_ids(&mut self, a: BufferId, k: usize) -> Result<(BufferId, [usize; 2]), TtError> {
         self.rep_op("top_k", |bf, s, m| bf.top_k_ids(s, m.id(a)?, k))
     }
+    fn top_k_pairs(
+        &mut self,
+        a: BufferId,
+        of_pairs: bool,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("top_k", |bf, s, m| bf.top_k_pairs(s, m.id(a)?, of_pairs))
+    }
     fn leave_out(
         &mut self,
         a: BufferId,

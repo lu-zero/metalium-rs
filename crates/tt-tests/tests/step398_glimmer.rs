@@ -43,7 +43,8 @@ fn teacher() -> Vec<Vec<Vec<f32>>> {
 /// The whole model under the performance contract (BFP8 matrices, BF16 activations, table, keys and
 /// values), teacher-forced over HuggingFace's prompt set: each case's prompt a chunk into the
 /// staging cache and a slot of its own, then the four continuations decoded **at once**, a token of
-/// each a step.
+/// each a step; then again by passes of eight tokens a slot, as a round checks its drafts
+/// (crates/tt-models/src/glimmer/README.md).
 #[test]
 #[cfg_attr(
     not(feature = "silicon"),
@@ -64,7 +65,12 @@ fn four_sequences_on_two_cards_agree_with_transformers() {
             &devices,
             std::sync::Arc::new(Ethernet),
         );
-        let g = Traced::new(&model, &Plan::for_context(3840, CASES.len(), &[960])).unwrap();
+        const ROWS: usize = 8;
+        let plan = Plan {
+            checks: vec![ROWS],
+            ..Plan::for_context(3840, CASES.len(), &[960])
+        };
+        let g = Traced::new(&model, &plan).unwrap();
         let mut got: Vec<Vec<Vec<f32>>> = Vec::new();
         for (slot, case) in CASES.iter().enumerate() {
             got.push(vec![g.chunk_logits(case.prompt, 0).unwrap()]);
@@ -86,10 +92,48 @@ fn four_sequences_on_two_cards_agree_with_transformers() {
                 }
             }
         }
-        let a = agreement(&CASES, &got, &flex);
-        println!("AGREEMENT Muse Glimmer 1.5, BFP8, two cards, four slots: {a}");
-        assert!(a.top1 >= TOP1 && a.top5 >= TOP5, "{a}");
-        assert!(a.pcc_mean >= PCC, "{a}");
+        // The same positions again by passes, from the prompts read again: the slot of the case that
+        // finished first has had its prompt's first position written over since.
+        let mut checked: Vec<Vec<Vec<f32>>> = Vec::new();
+        for (slot, case) in CASES.iter().enumerate() {
+            checked.push(vec![g.chunk_logits(case.prompt, 0).unwrap()]);
+            g.commit(slot, case.prompt.len()).unwrap();
+        }
+        for i in (0..longest - 1).step_by(ROWS) {
+            let (mut tokens, mut positions) = (Vec::new(), Vec::new());
+            let fed = |c: &tt_models::prompt_sets::Case| {
+                let fed = &c.continuation[..c.continuation.len() - 1];
+                fed.get(i..fed.len().min(i + ROWS)).unwrap_or(&[]).to_vec()
+            };
+            for c in &CASES {
+                let mut row = fed(c);
+                positions.push(if row.is_empty() {
+                    0
+                } else {
+                    c.prompt.len() + i
+                });
+                row.resize(ROWS, 0);
+                tokens.extend(row);
+            }
+            let rows = g.check_logits(&tokens, &positions).unwrap();
+            for ((checked, rows), c) in checked.iter_mut().zip(rows.chunks(ROWS)).zip(&CASES) {
+                checked.extend_from_slice(&rows[..fed(c).len()]);
+            }
+        }
+        for (how, got) in [
+            ("a token a step", got),
+            ("checked eight at a time", checked),
+        ] {
+            for i in 0..CASES.len() {
+                let of = i..i + 1;
+                let a = agreement(&CASES[of.clone()], &got[of.clone()], &flex[of]);
+                println!("case {i}, {how}: {a}");
+            }
+            let a = agreement(&CASES, &got, &flex);
+            println!("AGREEMENT Muse Glimmer 1.5, BFP8, two cards, four slots, {how}: {a}");
+            assert!(a.top1 >= TOP1 && a.top5 >= TOP5, "{how}: {a}");
+            assert!(a.pcc_mean >= PCC, "{how}: {a}");
+        }
     });
 }
 
@@ -302,7 +346,38 @@ fn four_layers_on_two_cards_are_burn_flex_s() {
             &want,
         );
         assert!(eager >= PCC && traced >= PCC, "{eager} {traced}");
+        checks_drafted_tokens(&model, CASES[0].prompt, &want);
     });
+}
+
+/// `prompt` in one slot of two and [`FORCED`] after it by passes of eight tokens a slot, as a draft's
+/// are checked: two right ones and six others, then from the first refused on, the other four and two
+/// more. Each right token's row is `want`'s; the control, a refused token's, is not.
+fn checks_drafted_tokens(model: &ShardedGlimmer<Tt>, prompt: &[i32], want: &[Vec<f32>]) {
+    const ROWS: usize = 8;
+    let plan = Plan {
+        slots: 2,
+        checks: vec![ROWS],
+        ..Plan::for_context(POSITIONS, 2, &[CHUNK])
+    };
+    let g = Traced::new(model, &plan).unwrap();
+    let mut got = vec![g.chunk_logits(prompt, 0).unwrap()];
+    g.commit(1, prompt.len()).unwrap();
+    let other = 1000;
+    let mut refused = Vec::new();
+    for (from, right) in [(0, 2), (2, 4)] {
+        let mut tokens = vec![other; 2 * ROWS];
+        tokens[ROWS..ROWS + right].copy_from_slice(&FORCED[from..from + right]);
+        let rows = g.check_logits(&tokens, &[0, prompt.len() + from]).unwrap();
+        got.extend_from_slice(&rows[ROWS..ROWS + right]);
+        if from == 0 {
+            refused = rows[ROWS + right].clone();
+        }
+    }
+    let least = least("checked eight at a time", &got, want);
+    let refused = pearson(&refused, &want[3]);
+    println!("after a refused token: {refused:.6}");
+    assert!(least >= PCC && refused < least, "{least} {refused}");
 }
 
 /// A prompt of 4,797 tokens through the first four layers on both cards, by their traces: past the

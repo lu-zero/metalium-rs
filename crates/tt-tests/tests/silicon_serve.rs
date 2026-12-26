@@ -71,7 +71,7 @@ fn config(model: Model, cards: Cards, max_len: usize, chunks: &[usize]) -> Engin
         policy: Default::default(),
         keep: None,
         keep_host: None,
-        guess: model.guesses(),
+        guess: model.blocks().first().copied(),
     }
 }
 
@@ -279,7 +279,12 @@ fn serve_cases(
 
     let text = text(model);
     for (c, (got, secs)) in cases.iter().zip(&served) {
-        let (want, ids) = expected(&text, g, model.guesses(), &prompt_ids(&text, c, vars));
+        let (want, ids) = expected(
+            &text,
+            g,
+            !model.blocks().is_empty(),
+            &prompt_ids(&text, c, vars),
+        );
         println!(
             "MEASURE serve {label}: {:?}: {} tokens in {secs:.2} s; the generator's first {} of \
              {} tokens are HuggingFace's greedy continuation's",
@@ -528,7 +533,7 @@ fn smollm2_serves_its_own_greedy_reply_on_one_card() {
             let prompt = cases[..3].iter().flat_map(|c| c.prompt).copied();
             second_turn(
                 g,
-                m.guesses(),
+                !m.blocks().is_empty(),
                 "smollm2 one card",
                 &prompt.collect::<Vec<_>>(),
                 cases[1].prompt,
@@ -684,7 +689,7 @@ fn qwen4_serves_on_two_cards() {
             let message = prompt_ids(&text, &qwen4_35b_a3b::CASES[1], &vars);
             second_turn(
                 g,
-                m.guesses(),
+                !m.blocks().is_empty(),
                 "qwen4 pipeline",
                 &prompt_ids(&text, &long, &vars),
                 &message,

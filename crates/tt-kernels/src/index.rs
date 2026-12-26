@@ -1152,6 +1152,19 @@ pub enum Repeats {
     Unordered,
 }
 
+/// The most indices whose batches a session writes as one op after another ([`scatter_batches`]).
+const SCATTER_BATCHED_ROWS: usize = 256;
+
+/// Whether a scatter of `n` indices over `ct` tile columns, the last of equal ones winning, is
+/// better as an op a batch of 32, one after another, than as one op whose every batch waits on a
+/// unit a tile column: few batches, and units enough that a batch's own index ranges
+/// ([`SCATTER_SPLIT_ROWS`]) take at least four times the columns'. Measured on narrow rows (a
+/// draft's 128 head rows of 128 BF16 columns): 101 us a write as one op on four units, 9 us an op
+/// of 32 rows on 32.
+pub(crate) fn scatter_batches(n: usize, ct: usize, units: usize) -> bool {
+    n > 32 && n <= SCATTER_BATCHED_ROWS && units.min(ct * 32 / SCATTER_SPLIT_ROWS) >= 4 * ct
+}
+
 /// The work [`scatter_rows_jobs`] can share between units, for a session to choose them by:
 /// each job's tile columns, and for one batch of indices (32 or fewer) its index ranges too.
 pub(crate) fn scatter_rows_work(dst: &DramTensor, n: usize, values_tiles: usize) -> usize {

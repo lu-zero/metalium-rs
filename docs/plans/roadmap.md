@@ -95,7 +95,9 @@ wait for room, dense `A` multicast from spare units, and smaller items. Also ope
   are unpacks and products.
 - [ ] Attention's merge as one op (three now); masks and indices made once a step (~0.5 ms).
 - [ ] Exchanges in BFP8: half the bytes, ~4 ms a step. Needs the agreement run again.
-- [ ] Drafting with `Muse-Glimmer-1.5-30B-assistant`: its acceptance and the cost of a pass over its tokens decide it.
+- [ ] A long prompt's copy to the host's memory is made at its end: over 2 s at 262,144 positions, in which nobody gets a token.
+  Make it a chunk at a time as the prompt is read.
+- [ ] The first request after a build without saved traces waits 7 s for its slots' rings to be put on the cards: put them there in the build.
 - [ ] Agreement with the base model past 8,192 positions.
 
 **Inkling 2 Mini, on hold** ([README](../../crates/tt-models/src/inkling/README.md))

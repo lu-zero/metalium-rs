@@ -11774,6 +11774,73 @@ pub fn argmax_partials_from(
     Ok(Work { out, jobs, desc })
 }
 
+/// Each row's argmax of a `[rows, cols]` F32 `a` of any number of rows, at most [`ARGMAX_RUN_MAX`]
+/// tiles wide, as an I32 `[rows, 1]`: one op, a job a tile row that folds its tiles and chooses
+/// ([`crate::sfpu::select::fold_index_rows`]).
+pub fn argmax_tall(alloc: &mut DramAlloc, a: &DramTensor) -> Result<Work> {
+    use crate::sfpu::{reduce, select};
+    a.expect("an argmax", Elem::F32)?;
+    let [rt, ct] = a.grid();
+    if a.rows == 0 || a.cols == 0 || ct > ARGMAX_RUN_MAX {
+        return Err(TensorError::Shape(format!(
+            "an argmax of [{}, {}] in one op: rows of at most {} columns",
+            a.rows,
+            a.cols,
+            32 * ARGMAX_RUN_MAX
+        )));
+    }
+    let layout = reduce::plan_layout(1, ct).map_err(|e| TensorError::Shape(e.to_string()))?;
+    let kernel = |rows: usize| {
+        let (roles, loops) = select::roles(
+            &layout,
+            ct,
+            &select::prologue_rows(0, rows),
+            &select::accumulate_rows(a.cols - 1, rows),
+            &select::fold_index_rows(rows),
+        );
+        Step::Kernel {
+            roles: Arc::new(roles),
+            init: layout.init.clone(),
+            mop: Box::new([None; 3]),
+            loops: Arc::new(loops),
+            half: None,
+        }
+    };
+    let out = DramTensor::alloc_elem(alloc, a.rows, 1, Elem::I32)?;
+    let run = |what: u32, t: &DramTensor, first: usize, n: usize, at: u64| {
+        let r = t.tensor_ref().encode();
+        let stride = t.grid()[1] as u32;
+        vec![
+            [what, first as u32, n as u32, at as u32, 0, stride, 0, 0],
+            r[0],
+            r[1],
+        ]
+    };
+    let whole = kernel(32);
+    let jobs = (0..rt)
+        .map(|tr| {
+            let rows = (a.rows - 32 * tr).min(32);
+            vec![
+                Step::List {
+                    what: "argmax gather",
+                    entries: run(record::READ_RUN, a, tr * ct, ct, layout.in_at),
+                },
+                if rows == 32 {
+                    whole.clone()
+                } else {
+                    kernel(rows)
+                },
+                Step::List {
+                    what: "argmax scatter",
+                    entries: run(record::WRITE_RUN, &out, tr, 1, layout.out_at),
+                },
+            ]
+        })
+        .collect();
+    let desc = crate::graph::OpDesc::new("argmax_tall", [a], [&out]);
+    Ok(Work { out, jobs, desc })
+}
+
 /// Most partials one job of [`argmax_fold`] or [`argmax_choose`] reads: all of them sit in its L1
 /// at once, and its unpacker's program is a tile's each. A row of up to 2,048 tiles (65,536
 /// columns) has at most this many partials ([`ARGMAX_RUN_MAX`] tiles a run over at most
@@ -12431,15 +12498,17 @@ pub fn top_k_partials(
 }
 
 /// A middle level of a wide row's top-k, for more partials than one choice takes
-/// ([`TOP_K_FAN_IN`]): each row's partials in runs of at most that many, each run's `k` best a
-/// partial again. The order is total and every index the row's own, so the levels choose what one
+/// ([`TOP_K_FAN_IN`]), or for one that holds a row's `k` best with their values
+/// ([`Session::top_k_pairs`](crate::session::Session::top_k_pairs)): each row's partials in runs of
+/// at most that many, each run's `k` best a partial again. The order is total and every index the row's own, so the levels choose what one
 /// choice over every partial would.
 pub fn top_k_fold(alloc: &mut DramAlloc, partials: &DramTensor, k: usize) -> Result<Work> {
     use crate::sfpu::topk;
     let pt = partials.grid()[1];
-    if pt <= TOP_K_FAN_IN {
+    if pt < 2 || k == 0 || k > topk::MAX_K {
         return Err(TensorError::Shape(format!(
-            "a top-k level over {pt} partials: more than {TOP_K_FAN_IN}"
+            "a top-{k} level over {pt} partials: at least two, up to {} a row",
+            topk::MAX_K
         )));
     }
     let all = runs(pt, 1, TOP_K_FAN_IN);

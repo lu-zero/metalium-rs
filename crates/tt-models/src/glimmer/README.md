@@ -5,7 +5,7 @@ positions each. Served with `cargo run -p tt-serve --release -- --model muse-gli
 ([tt-serve](../../../tt-serve/README.md)).
 
 - **Checkpoint:** `meta-models/Muse-Glimmer-1.5-30B`, BF16, 12 shards, 59.6 GB: `cargo xtask fetch-weights --model
-  muse-glimmer-1.5`. The vision tower, its adapter and its projection share the last shard and are left unread, by
+  muse-glimmer-1.5`, and what guesses its tokens, `--model muse-glimmer-1.5-assistant` (5.5 GB). The vision tower, its adapter and its projection share the last shard and are left unread, by
   name.
 - **Reference:** `transformers` 5.24.1, through `reference/glimmer_reference.py`, which streams the layers from the
   shards.
@@ -31,6 +31,7 @@ state. What sets it apart:
 | [`../glimmer.rs`](../glimmer.rs) | The configuration and the plain model, whole or its first layers, or streamed a layer at a time (`streamed_logits`) on a host that cannot hold it |
 | [`checkpoint.rs`](checkpoint.rs) | `Checkpoint`: the mapped shards, from which a card's part of a matrix is read |
 | [`sharded.rs`](sharded.rs) | `ShardedGlimmer`: the model in shards that run in lockstep, its caches, its chunk and step |
+| [`dflash.rs`](dflash.rs), [`sharded/draft.rs`](sharded/draft.rs) | The draft model on a host, and its halves on two cards with the round it takes part in |
 | [`traced.rs`](traced.rs) | `Plan` (shapes) and `Traced` (the traces, slots, resuming), `Ethernet` (the exchange), `card_storage` (formats) |
 
 The sharded form does not go through `TracedGenerator`: its steps take a token of each slot at the slot's own
@@ -75,12 +76,63 @@ the two are one cache.
   about 61 MB a card. It can be gone on from where rings were kept, and only there.
 
 **Sampling.** A greedy token is the larger of the two halves' largest. Once any slot draws, every slot's logits are
-read back and the host draws (`choose_on_host`). Because of that a reply cannot be held to a grammar: the server
-refuses forced calls and JSON formats for it.
+read back and the host draws (`choose_on_host`). A reply held to a grammar has its token chosen again from the last
+pass's logits (`choose_again`).
 
 **Its own operations:** `burn_tt::attention_bounded` (scores that are bounded need no running maximum, so blocks of
 keys are summed in any number of units), `burn_tt::sum_norm_add` (the parts' sum, the norm, the residual add and the
 next norm as one op).
+
+## Guessed tokens
+
+`meta-models/Muse-Glimmer-1.5-30B-assistant` ("DFlash-2", Apache 2.0, 2.77 billion parameters) proposes a block of tokens in
+one pass, from hidden states of the model; the model checks them in its own next pass. `tt-serve` does so by default,
+eight tokens a request a pass (`--guess`): in 8 it is faster than in 4 or 16.
+
+| Part | What it does |
+|---|---|
+| Target features | The residual stream **leaving** layers 1, 13, 25, 37 and 49 (counted from 0; the input of the next layer), not normed, one row a committed token. `fc` (5 x 6,656 -> 6,656) and an RMSNorm make them one row of context. |
+| Context keys and values | Each of the 5 layers projects that row with its own `k_proj` and `v_proj`, the ones its block uses; keys are head-normed and rotated at the token's position (theta 500,000). Only committed tokens enter. A query sees positions less than 2,048 before it. |
+| Block | The anchor (the last token chosen) and 15 mask tokens (201,818) at the next 16 positions, as the target's table gives them, **without** the norm the target applies to its embeddings. Pre-norm layers of the target's width: 32 query and 8 key/value heads of 128, a SiLU MLP of 19,968. Attention is **bidirectional** in the block. |
+| Convolution | Around the attention and around the MLP, a two-tap causal filter over the block's rows: a fixed coefficient a channel plus one a group of 16 channels, projected from the sublayer's normed input. One filter on the sublayer's input, one on its output. |
+| Selector | The target's head on rows 1..15 gives 16 candidates a row. Token `b` after token `a` scores `logit(b) + sum_r before[a]_r (project(h))_r after[b]_r`, rank 256. The draft is the greedy walk from the anchor; under sampling each step is drawn from the softmax of its 16 scores. |
+| Shared | The target's token table and head. The file holds neither. |
+
+**A round is one trace** (`Key::DraftRound`, `Traced::round`): it drafts a block from each slot's last token, checks it as
+a pass of so many tokens a slot, and commits the model's features to the draft's rings. The walk is on the card; what is
+accepted is decided on the host by the rule every model shares (`speculative::accept`): the model's own choice a row, a
+draw a token, as far as it is the row's guess. A plan with rounds has no steps.
+
+- **Every token is the model's own choice**, greedy or sampled. A pass of eight rows rounds otherwise than one of one
+  row, so a reply can part from a step's where two tokens are almost equally likely. Both agree with the base model alike.
+- **Nothing is undone for a refused guess.** The next pass writes over its rows. In a ring the few refused rows have
+  replaced positions out of every window; the draft's own ring has room for a block past its window (2,080 rows).
+- **Memory:** 1.52 GB a card for the draft, and 21 MB a card a slot.
+- **It gains by what a text repeats:** a round keeps 2.3 to 2.8 tokens of prose or code, 5 to 6 of a repair, a count or
+  an extraction ([log](../../../../docs/learnings/performance-log.md#muse-glimmer-15-guesses-its-tokens-2026-12-26-cards-0-and-1)).
+- **Do not judge a card's features by a repetitive text.** Over one sentence 200 times, one unit in the last place of the
+  embeddings moves layer 49 by 3%.
+
+**Sources of the draft.** The authors' `z-lab/dflash`, `dflash/model.py` at `07ebd93db9f472af339b644bb70221ad8428328a`, which Meta
+carries as its own port's reference (`pytorch/executorch` at `02175539d5904e87c6958f599fbc4730eb5cf273`,
+`examples/models/muse-glimmer/tests/dflash_reference.py`). Read against vLLM (`5e2296e447b9d076b231f87bc788b67ca693d271`),
+SGLang (`d784795da8563605edc35fe720a6e970e5622593`) and llama.cpp (`d5a02350c7ed3bfba5195bab6359b3e9c118ba0f`).
+
+**It is 1.5's draft.** Its repository names Muse-Glimmer-1.5-30B as the base model, and 1.0 has drafts of its own
+(`meta-models/Muse-Glimmer-30B-assistant`, an earlier architecture; `incoai/Muse-Glimmer-30B-DFlash2`, the same shapes and
+another digest).
+
+**Two details that would lower acceptance without failing**, and how they were settled:
+
+- *Which stream.* "Layer 1" could be the stream entering or leaving it. All five implementations above take
+  `hidden_states[layer + 1]`, the one leaving, for this architecture; earlier Muse drafts differ. The choice rests on
+  them: the control (`--taps 0,12,24,36,48`, the streams entering) is worse on every pooled figure but one, and only a
+  little (block 16: 4.31 tokens a pass to the ends against 4.48, 4.69 a whole round against 5.08; block 8: 4.00 both,
+  4.17 against 4.33), which 112 tokens cannot tell from chance. Repeat it on long transcripts.
+- *Which logits.* The target scales its logits by 0.196 and caps them at 20. 1.0's DFlash-2 states the same two
+  constants in its configuration, 1.5's states neither, so every implementation gives 1.5's selector the head's raw
+  product. That is what the configuration says and what is built. The control agrees: scaled and capped, block 16
+  falls from 4.48 to 3.29 tokens a pass over the prompt set.
 
 ## Checks
 
@@ -89,6 +141,9 @@ next norm as one op).
 | The preset; four layers past the window; the whole model streamed, against the reference | `tests/glimmer_host.rs` |
 | First layers on one card; four layers on two; a prompt past the window: burn-flex's | `step398_glimmer` (the first is in the smoke run) |
 | The whole model against `transformers`, four sequences at once | `step398_glimmer::four_sequences_on_two_cards_agree_with_transformers` |
+| The draft against the authors' code: its drafts, candidates and rounds | `tests/glimmer_dflash_host.rs` |
+| Rounds against steps, and what they keep, over eight replies | `silicon_glimmer_transcripts` (a benchmark); `glimmer-acceptance` on a host |
+| Chunks and rounds in turn, for minutes | `stress_glimmer` |
 | Four users through the server | `silicon_serve::glimmer_serves_four_users_on_two_cards` |
 | A prompt that fills the caches, three facts in it recalled | `silicon_glimmer_long` (a benchmark, about 40 minutes) |
 
@@ -104,14 +159,16 @@ TT_GEN_SLOTS=4 cargo xtask bench --release --filter silicon_bench_glimmer::glimm
 `glimmer_half_layers` times one card's half of the first `TT_GEN_LAYERS` (4) layers, on one card. Both read
 `TT_GEN_MAX_LEN` (8,192), `TT_GEN_SLOTS` (1), `TT_GEN_CHUNKS` (960), `TT_GEN_LENS` and `TT_GEN_NEW` (64).
 
-**Performance:** 54.1 ms a step of four tokens and 403 ms a chunk of 960 at 8,192 positions; a prompt that fills 262,144
-positions is read in 164.0 s (`1798234776`). Two cards, performance contract
+**Performance:** a round for four users takes 81.4 ms and gives each 3.66 tokens over eight replies (2.3 to 2.4 in prose);
+a step without guesses takes 57.1. A chunk of 960 takes 403 ms at 8,192 positions; a prompt that fills 262,144 positions
+is read in 167.2 s, and a round there takes 102.7 ms (`1798259443`). Two cards, performance contract
 ([scoreboard](../../../../docs/learnings/performance-scoreboard.md)).
 
 ## Limits
 
 - Two cards only. The weights are 30.9 GB in BFP8.
-- About 3.8 GB of GDDR a card is left at 262,144 positions and four slots, so a longer context means fewer slots.
+- 0.59 GB of GDDR a card is left at 262,144 positions and four slots, 16 MB on the fullest channel; without guesses
+  about 3.5 GB. A longer context means fewer slots.
 - Agreement with the base model is measured on short prompts. Past the window, four layers are held to burn-flex; at
   262,028 tokens only recalled facts are checked.
 - The weights are read to their end even when the server is stopped while loading them.

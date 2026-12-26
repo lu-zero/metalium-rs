@@ -892,6 +892,19 @@ bytes      = 178
 sha256     = "2d4f50d0d337945659503d0f6398e624cb38b7d43f9efb61272dac9851c6cff9"
 on_request = true
 
+# Its DFlash-2 drafter for speculative decoding (Apache 2.0): five Qwen3-style layers over the target's
+# hidden states, BF16, without an embedding or a head of its own (`tt_models::glimmer::dflash`,
+# crates/tt-models/src/glimmer/README.md). Fetched only by `--model muse-glimmer-1.5-assistant`
+# (`on_request`): 5.5 GB. `config.json` is not pinned, as for every model.
+[[weights.files]]
+model      = "muse-glimmer-1.5-assistant"
+repo       = "meta-models/Muse-Glimmer-1.5-30B-assistant"
+revision   = "f8417c127ef82fd30337acd210ea2a89c9f9f65c"
+file       = "model.safetensors"
+bytes      = 5544328424
+sha256     = "8efd4ed1bdafd9f0b606a58a5c6d7fe36ae56cc0b64989140a0c5f1a8cbeecfa"
+on_request = true
+
 # The ladder's test inputs: natural photographs, so a top-1 comparison between burn-tt and
 # burn-flex is between real classes and not between near-tied logits of noise. Fetched with the
 # weights (`cargo xtask fetch-weights --model images`) into vendor/weights/images/. COCO val2017

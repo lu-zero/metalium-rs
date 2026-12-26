@@ -16,6 +16,11 @@ weights = []
 name = "tt_models"
 path = "src/lib.rs"
 
+# How many tokens a round Glimmer's draft gets accepted (crates/tt-models/src/glimmer/README.md).
+[[bin]]
+name = "glimmer-acceptance"
+path = "src/bin/glimmer_acceptance.rs"
+
 [dependencies]
 burn.workspace = true
 burn-store.workspace = true
@@ -33,6 +38,9 @@ memmap2 = "0.9"
 libc.workspace = true
 safetensors = "0.7"
 rayon = "1.12"
+# The transcripts `glimmer-acceptance` reads.
+serde = { workspace = true, features = ["std"] }
+serde_json = "1"
 
 # Decodes the pinned JPEG test inputs (`cargo xtask fetch-weights` also fetches them). Dev-only
 # like the rest of the crate; the workspace's `image` carries no codecs, so this adds one.

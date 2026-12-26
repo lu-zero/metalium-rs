@@ -1609,8 +1609,13 @@ impl<'m, B: TracedBackend, M: StagedDecoder<B>> Stage<'m, M, B> {
                     model.chunk_from(enter, start, last, rows.clone(), len, cache)
                 }
                 Key::Step(len) => model.step_from(enter, start, rows.clone(), len, cache),
-                Key::Fresh | Key::CatchUp | Key::Guess(_) | Key::Settle => {
-                    unreachable!("not a pass")
+                Key::Fresh
+                | Key::CatchUp
+                | Key::Guess(_)
+                | Key::Settle
+                | Key::Check { .. }
+                | Key::DraftRound { .. } => {
+                    unreachable!("not a pass of a pipeline")
                 }
             }
         };

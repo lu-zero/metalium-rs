@@ -1909,6 +1909,10 @@ pub(crate) enum Key {
     Step(usize),
     /// A chunk of `c` tokens attending to `len` positions.
     Chunk { c: usize, len: usize },
+    /// A step of `rows` tokens a sequence, drafted ones it checks, attending to `len` positions.
+    Check { rows: usize, len: usize },
+    /// A block of `rows` tokens a sequence, drafted and checked, attending to `len` positions.
+    DraftRound { rows: usize, len: usize },
     /// A prompt's start ([`FixedShapeDecoder::fresh_state`]), before its first chunk.
     Fresh,
     /// The state caught up for a longer pass ([`FixedShapeDecoder::caught_up`]).

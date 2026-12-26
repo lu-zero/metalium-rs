@@ -8,6 +8,7 @@ use burn_tt::mesh_pair::{self, PairConfig};
 use burn_tt::{Numerics, TileChoice, Topology, TtConfig, TtDevice, TtError, Zeros};
 use tt_models::generate::{FixedShapeDecoder, GenerateError, Shapes, TracedGenerator};
 use tt_models::glimmer::checkpoint::Checkpoint;
+use tt_models::glimmer::dflash::MUSE_GLIMMER_1_5_DFLASH;
 use tt_models::glimmer::sharded::ShardedGlimmer;
 use tt_models::glimmer::traced::{card_storage, Ethernet, Plan, Traced};
 use tt_models::glimmer::MUSE_GLIMMER_1_5;
@@ -144,9 +145,14 @@ impl Model {
         }
     }
 
-    /// Whether its tokens can be guessed and checked several at a time ([`EngineConfig::guess`]).
-    pub fn guesses(self) -> bool {
-        self == Model::Qwen4_35bA3b
+    /// The sizes of a pass whose tokens are guessed and checked together ([`EngineConfig::guess`]), the
+    /// one to use first; none where the model has nothing to guess with.
+    pub fn blocks(self) -> &'static [usize] {
+        match self {
+            Model::Qwen4_35bA3b => &[tt_models::qwen4::mtp::GUESSES + 1],
+            Model::MuseGlimmer1_5 => &[8, 4, MUSE_GLIMMER_1_5_DFLASH.block],
+            _ => &[],
+        }
     }
 
     /// The positions the model was trained for (its pinned `config.json`'s
@@ -224,9 +230,10 @@ pub struct EngineConfig {
     /// Bytes of the host's memory to keep them in as well, taken as they come; `None` for a quarter of what
     /// is available once the model is ready.
     pub keep_host: Option<u64>,
-    /// Guess tokens with the model's own layer for it and check them a round at a time
-    /// ([`Model::guesses`]): the same model's choices, in fewer passes, for the layer's memory.
-    pub guess: bool,
+    /// The tokens of a request that a decode pass takes, its last one and guesses at those after it, which
+    /// the model checks: one of [`Model::blocks`], or `None` for a token a pass. The replies are as much
+    /// the model's, in fewer passes, for the memory of what guesses.
+    pub guess: Option<usize>,
 }
 
 /// GDDR left on each card beside the conversations kept: for the sampled choices captured at their
@@ -353,11 +360,14 @@ impl EngineConfig {
             }
             _ => {}
         }
-        if self.guess && !self.model.guesses() {
-            return Err(format!(
-                "guessed tokens: {} is served without them",
-                self.model.name()
-            ));
+        if let Some(rows) = self.guess {
+            let (name, blocks) = (self.model.name(), self.model.blocks());
+            if blocks.is_empty() {
+                return Err(format!("guessed tokens: {name} is served without them"));
+            }
+            if !blocks.contains(&rows) {
+                return Err(format!("{name} in passes of {rows} tokens: of {blocks:?}"));
+            }
         }
         if self.model == Model::Inkling2Mini
             && matches!(self.cards, Cards::Device(Topology::Single { .. }))
@@ -489,7 +499,7 @@ fn qwen4_pipeline<R>(
         .map_err(|e| format!("loading {}'s layers {span:?}: {e}", config.model.name()))
     };
     let mut stages = tt_models::pipeline::load_stages(devices, load)?;
-    if config.guess {
+    if config.guess.is_some() {
         let (weights, files) = (QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
         Mtp::guess_for(&mut stages, &QWEN4_35B_A3B, weights, files, &devices[1])
             .map_err(|e| format!("loading {}'s guessing layer: {e}", config.model.name()))?;
@@ -582,13 +592,21 @@ pub fn with_decoder<R>(
 /// Muse Glimmer's traces as the scheduler drives them: one staging cache, and a cache a slot.
 struct Glimmer<'m>(Traced<'m, burn_tt::Tt>);
 
+impl Glimmer<'_> {
+    /// The tokens of a slot a round checks, where the model drafts.
+    fn block(&self) -> Option<usize> {
+        self.0.plan().rounds.first().copied()
+    }
+}
+
 impl SlotDecoder for Glimmer<'_> {
     fn slots(&self) -> usize {
         self.0.plan().slots
     }
 
     fn max_len(&self) -> usize {
-        self.0.plan().max_len
+        // A round's last draft has a row too.
+        self.0.plan().max_len - self.block().map_or(0, |r| r - 1)
     }
 
     fn chunk_rows(&self) -> usize {
@@ -667,6 +685,9 @@ impl SlotDecoder for Glimmer<'_> {
             .iter_mut()
             .map(|p| p.as_mut().map(|p| (p.sampler, &mut *p.draws)))
             .collect();
+        if let Some(rows) = self.block() {
+            return self.0.round(rows, tokens, positions, &mut picks);
+        }
         let next = self.0.step(tokens, positions, &mut picks)?;
         Ok(next.into_iter().map(|t| vec![t]).collect())
     }
@@ -724,21 +745,37 @@ pub fn with_slots<R>(
         &devices,
         std::sync::Arc::new(Ethernet),
     );
+    let model = match config.guess {
+        None => model,
+        Some(_) => {
+            let weights = Checkpoint::muse_glimmer_1_5_draft().map_err(|e| {
+                format!(
+                    "loading what guesses {}'s tokens (or serve it with --guess off): {e}",
+                    config.model.name()
+                )
+            })?;
+            model.with_draft(&MUSE_GLIMMER_1_5_DFLASH, &weights, &card_storage())
+        }
+    };
     let load_secs = t0.elapsed().as_secs_f64();
     let t0 = Instant::now();
     let chunks = config.chunks.as_deref().unwrap_or(&[960]);
-    let plan = Plan::for_context(config.max_len, config.slots, chunks);
+    let plan = Plan {
+        rounds: config.guess.into_iter().collect(),
+        ..Plan::for_context(config.max_len, config.slots, chunks)
+    };
     let g = Traced::new(&model, &plan).map_err(|e| unbuilt(config, &e.to_string()))?;
+    let g = Glimmer(g);
     let ready = Ready {
-        max_len: plan.max_len,
+        max_len: g.max_len(),
         load_secs,
         build_secs: t0.elapsed().as_secs_f64(),
         // Its cards' memory goes to its slots.
         kept: 0,
-        kept_host: keep_on_host(|bytes| g.keep_on_host(bytes), config),
+        kept_host: keep_on_host(|bytes| g.0.keep_on_host(bytes), config),
         chooses_again: true,
     };
-    Ok(f(&Glimmer(g), ready))
+    Ok(f(&g, ready))
 }
 
 /// Start the engine on its own thread, and wait until its traces are built. A `stop` before that ends
@@ -849,7 +886,7 @@ mod tests {
             policy: Policy::default(),
             keep: None,
             keep_host: None,
-            guess: false,
+            guess: None,
         };
         (config.slots, config.max_len) = (2, 131_072);
         let full = "device: the capture of Chunk: no 10362560 contiguous bytes left on channel 4: 1157952 free";
@@ -930,7 +967,7 @@ mod tests {
             policy: Policy::default(),
             keep: None,
             keep_host: None,
-            guess: false,
+            guess: None,
         };
         assert!(config.check().unwrap_err().contains("two cards"));
         let two = EngineConfig {
@@ -954,7 +991,7 @@ mod tests {
                 policy: Policy::default(),
                 keep: None,
                 keep_host: None,
-                guess: model.guesses(),
+                guess: model.blocks().first().copied(),
             }
             .with_whole_chunks()
         };
@@ -1016,7 +1053,7 @@ mod tests {
                 policy: Policy::default(),
                 keep: None,
                 keep_host: None,
-                guess: model.guesses(),
+                guess: model.blocks().first().copied(),
             };
             let staged = model == Model::Qwen4_35bA3b;
             assert_eq!(config(pipeline.clone()).check().is_ok(), staged);

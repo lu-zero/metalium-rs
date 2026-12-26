@@ -69,7 +69,9 @@ pub use ops::block_cache::{
     attention_chosen, attention_chosen_runs, block_cache_shape, blocks_fit, take_blocks,
     write_block_cache, ChosenShape,
 };
-pub use ops::chosen::{block_rows, select_blocks, wide_top_k_ids};
+pub use ops::chosen::{
+    block_rows, select_blocks, top_k_of_pairs, top_k_pairs, wide_top_k_ids, TOP_PAIRS,
+};
 pub use ops::delta_rule::{delta_rule, delta_wy, delta_wy_raw, delta_wy_raw_from};
 #[doc(hidden)]
 pub use ops::delta_rule::{delta_rule_one_op, set_delta_rule_one_op};

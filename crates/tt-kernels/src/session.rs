@@ -13562,8 +13562,26 @@ impl<T: Transport> Session<T> {
         column: bool,
         repeats: crate::index::Repeats,
     ) -> Result<(), TensorError> {
-        self.drop_twin(dst)?;
         let n = if column { indices.rows } else { indices.cols };
+        // Batches one after another, each an op of its own over many units, keep the order one op
+        // keeps on a unit a tile column (`index::scatter_batches`).
+        if column && repeats == crate::index::Repeats::LastWins && indices.cols == 1 {
+            let units = self.spread_for(n);
+            if crate::index::scatter_batches(n, dst.grid()[1], units) {
+                for first in (0..n).step_by(32) {
+                    let rows = 32.min(n - first);
+                    let at = indices.rows_view(first, rows)?;
+                    let block = tensor::BlockOperand {
+                        at: [values.at[0] + first, values.at[1]],
+                        dims: [rows, values.dims[1]],
+                        ..values
+                    };
+                    self.scatter_rows_with(dst, &at, block, column, repeats)?;
+                }
+                return Ok(());
+            }
+        }
+        self.drop_twin(dst)?;
         let tiles = values.dims[0].div_ceil(32) * values.dims[1].div_ceil(32);
         let units = self.spread_for(crate::index::scatter_rows_work(dst, n, tiles));
         let jobs = crate::index::scatter_rows_jobs(dst, indices, values, column, repeats, units)?;
@@ -14755,7 +14773,17 @@ impl<T: Transport> Session<T> {
     /// with no download of its logits. Any width: past [`tensor::ARGMAX_FAN_IN`] partials (a row
     /// wider than 65,536 columns), they fold in levels first ([`tensor::argmax_fold`]), one op a
     /// level, so a wide vocabulary's row is never cut into parts.
+    ///
+    /// More than 32 rows, of at most `32` [`tensor::ARGMAX_RUN_MAX`] columns, are one op
+    /// ([`tensor::argmax_tall`]).
     pub fn argmax_row(&mut self, a: &DramTensor) -> Result<DramTensor, TensorError> {
+        if a.rows > 32 {
+            let work = tensor::argmax_tall(&mut self.dram_state()?.alloc, a)?;
+            let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+            let out = self.execute_on(work, units, RESET_BUDGET)?;
+            out.set_pad(tensor::Pad::Undefined);
+            return Ok(out);
+        }
         let partials = self.argmax_levels(a, 0)?;
         self.argmax_choose(partials)
     }
@@ -14968,18 +14996,9 @@ impl<T: Transport> Session<T> {
             let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
             self.execute_on(work, units, RESET_BUDGET)?
         } else {
-            let units = self.spread_for(ct).clamp(1, ARGMAX_UNITS);
-            let work = tensor::top_k_partials(&mut self.dram_state()?.alloc, a, k, units)?;
-            let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
-            let mut partials = self.execute_on(work, units, RESET_BUDGET)?;
+            let mut partials = self.top_k_partials(a, k)?;
             while partials.grid()[1] > tensor::TOP_K_FAN_IN {
-                let work = self
-                    .dram_state()
-                    .and_then(|d| tensor::top_k_fold(&mut d.alloc, &partials, k));
-                let next = work.and_then(|work| {
-                    let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
-                    self.execute_on(work, units, RESET_BUDGET)
-                });
+                let next = self.top_k_fold(&partials, k);
                 self.free(partials)?;
                 partials = next?;
             }
@@ -14995,6 +15014,57 @@ impl<T: Transport> Session<T> {
         };
         out.set_pad(tensor::OpPadding::produces(&tensor::TopKIds, &[a]));
         Ok(out)
+    }
+
+    /// The first phase of a wide row's top-k ([`tensor::top_k_partials`]).
+    fn top_k_partials(&mut self, a: &DramTensor, k: usize) -> Result<DramTensor, TensorError> {
+        let units = self.spread_for(a.grid()[1]).clamp(1, ARGMAX_UNITS);
+        let work = tensor::top_k_partials(&mut self.dram_state()?.alloc, a, k, units)?;
+        let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+        self.execute_on(work, units, RESET_BUDGET)
+    }
+
+    /// One level of a wide row's top-k over partials ([`tensor::top_k_fold`]).
+    fn top_k_fold(&mut self, partials: &DramTensor, k: usize) -> Result<DramTensor, TensorError> {
+        let work = tensor::top_k_fold(&mut self.dram_state()?.alloc, partials, k)?;
+        let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+        self.execute_on(work, units, RESET_BUDGET)
+    }
+
+    /// Each row's [`topk::MAX_K`](crate::sfpu::topk::MAX_K) (16) largest elements of the F32 `a`
+    /// (`[rows, cols]`) with their indices, as an F32 `[rows, 32]`: the values best first, then the
+    /// indices, whole numbers, in the same order. The order is [`Session::top_k_ids`]'; a value is
+    /// the element's bits but for `-0`, which is `+0`, and a NaN, which is the positive quiet one.
+    ///
+    /// With `of_pairs`, `a` is such results side by side (`[rows, 32 n]`, `n` 2 or more), the
+    /// indices what the caller made of them (whole numbers `0..2^24`, no two of a row equal), and
+    /// the result the best of all of them: a row split over cards.
+    ///
+    /// Its levels are `top_k_ids`' down to one partial, which is this form
+    /// ([`crate::sfpu::topk::partial_finish`]); no gather reads the row again.
+    pub fn top_k_pairs(
+        &mut self,
+        a: &DramTensor,
+        of_pairs: bool,
+    ) -> Result<DramTensor, TensorError> {
+        let k = crate::sfpu::topk::MAX_K;
+        if of_pairs && (a.elem != tensor::Elem::F32 || a.cols < 64 || a.cols % 32 != 0) {
+            return Err(TensorError::Shape(format!(
+                "the best of [{}, {}] {:?} pairs: two or more F32 tiles a row",
+                a.rows, a.cols, a.elem
+            )));
+        }
+        let mut best = match of_pairs {
+            true => self.top_k_fold(a, k)?,
+            false => self.top_k_partials(a, k)?,
+        };
+        while best.grid()[1] > 1 {
+            let next = self.top_k_fold(&best, k);
+            self.free(best)?;
+            best = next?;
+        }
+        best.set_pad(tensor::Pad::Undefined);
+        Ok(best)
     }
 
     /// Run a decode row's RMSNorm as one op ([`Session::rms_norm`]); on by default. Off, it is

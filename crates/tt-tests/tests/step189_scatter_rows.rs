@@ -313,6 +313,44 @@ fn one_batch_split_between_units_writes_each_row_once_from_its_last_index() {
     });
 }
 
+/// Narrow rows at 33 to 256 indices on units enough: a batch of 32 after another, each an op over
+/// many units, leaves what one op leaves, a row named in two batches the later one's. Told apart by
+/// the lists the units ran: more than the one a tile column. (The control on the order: the first
+/// batch's row put back, the host's own result differs.)
+#[test]
+fn batches_one_after_another_leave_the_last_row() {
+    with_units(8, |s| {
+        for (cols, n) in [(64usize, 128usize), (32, 256), (40, 33), (64, 100)] {
+            let rows = 32 * 40;
+            let bits = raw_bits(cols as u64 + 9, rows * cols);
+            let t = s.upload_bits(&bits, rows, cols, Elem::F32).unwrap();
+            let mut idx: Vec<u32> = (0..n as u32).map(|i| (i * 37 + 11) % 1280).collect();
+            idx[n - 1] = idx[2];
+            let values = raw_bits(n as u64, n * cols);
+            let di = s.upload_bits(&idx, n, 1, Elem::I32).unwrap();
+            let dv = s.upload_bits(&values, n, cols, Elem::F32).unwrap();
+            let want = expected(&bits, cols, &idx, &values);
+            let first_wins = {
+                let (mut i, mut v) = (idx.clone(), values.clone());
+                i.truncate(n - 1);
+                v.truncate((n - 1) * cols);
+                expected(&bits, cols, &i, &v)
+            };
+            assert_ne!(want, first_wins, "the control");
+            let before = s.lists_per_tile();
+            s.scatter_rows_into(&t, &di, &dv, true).unwrap();
+            let what = format!("{n} rows of {cols} columns");
+            assert_bits(&s.download_bits(&t).unwrap(), &want, &what);
+            let after = s.lists_per_tile();
+            let ran = after.iter().zip(&before).filter(|(a, b)| a > b).count();
+            assert!(ran > cols.div_ceil(32), "{what}: on {ran} units");
+            for x in [t, di, dv] {
+                s.free(x).unwrap();
+            }
+        }
+    });
+}
+
 /// Negative controls: an index at the row count, or negative, is `DOMAIN`
 /// from the mover (code 11), and the valid indices beside it do not rescue it.
 #[test]

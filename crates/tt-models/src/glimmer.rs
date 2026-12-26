@@ -38,6 +38,7 @@
 //! ([`grouped_attention`]), as Llama's fixed-shape step does.
 
 pub mod checkpoint;
+pub mod dflash;
 pub mod sharded;
 pub mod traced;
 
@@ -190,6 +191,8 @@ pub struct Layer<B: Backend> {
 pub struct LayerCache<B: Backend> {
     pub k: Tensor<B, 4>,
     pub v: Tensor<B, 4>,
+    /// Threads a call's query rows are parted over ([`parted_attention`]).
+    threads: usize,
 }
 
 impl<B: Backend> LayerCache<B> {
@@ -198,6 +201,7 @@ impl<B: Backend> LayerCache<B> {
         Self {
             k: Tensor::zeros(shape, (device, dtype)),
             v: Tensor::zeros(shape, (device, dtype)),
+            threads: 1,
         }
     }
 }
@@ -267,6 +271,36 @@ pub fn grouped_attention<B: Backend>(
     out.reshape([n, heads, t, dv])
 }
 
+/// [`grouped_attention`] with the query rows parted over `threads` threads, for a host backend whose
+/// attention runs on one (burn-flex 0.21's does): a row's output reads no other row.
+fn parted_attention<B: Backend>(
+    q: Tensor<B, 4>,
+    k: Tensor<B, 4>,
+    v: Tensor<B, 4>,
+    mask: Option<Tensor<B, 4, Bool>>,
+    scale: f64,
+    threads: usize,
+) -> Tensor<B, 4> {
+    let t = q.dims()[2];
+    if threads == 1 || t == 1 {
+        return grouped_attention(q, k, v, mask, scale);
+    }
+    let rows = t.div_ceil(threads);
+    let parts = std::thread::scope(|s| {
+        let part = |from: usize| {
+            let n = rows.min(t - from);
+            let q = q.clone().narrow(2, from, n);
+            let mask = mask.clone().map(|m| m.narrow(2, from, n));
+            let (k, v) = (k.clone(), v.clone());
+            s.spawn(move || grouped_attention(q, k, v, mask, scale))
+        };
+        let running: Vec<_> = (0..t).step_by(rows).map(part).collect();
+        let done = running.into_iter().map(|r| r.join().expect("a part"));
+        done.collect::<Vec<_>>()
+    });
+    Tensor::cat(parts, 2)
+}
+
 impl<B: Backend> Attention<B> {
     fn new(cfg: &GlimmerConfig, device: &B::Device) -> Self {
         let (q, kv) = (cfg.heads * cfg.head_dim, cfg.kv_heads * cfg.head_dim);
@@ -308,12 +342,13 @@ impl<B: Backend> Attention<B> {
         cache.v = cache.v.clone().slice_assign(at, v.swap_dims(1, 2));
         let seen = [0..n, 0..kv_heads, 0..total, 0..d];
         let window = (!cfg.is_global(index)).then_some(cfg.sliding_window);
-        let out = grouped_attention(
+        let out = parted_attention(
             q,
             cache.k.clone().slice(seen.clone()),
             cache.v.clone().slice(seen),
             mask(start, t, window, &x.device()),
             (d as f64).powf(-0.5),
+            cache.threads,
         );
         let context = out.swap_dims(1, 2).reshape([n, t, heads * d]);
         let gate = sigmoid(project(x, &self.gate_proj));
@@ -403,6 +438,12 @@ pub struct Glimmer<B: Backend> {
     /// The whole architecture's shape, whatever depth is held. Not a parameter.
     config: GlimmerConfig,
 }
+
+/// The final hidden states `[1, t, hidden]`, and the streams the draft reads `[t, taps, hidden]`.
+pub type Tapped<B> = (Tensor<B, 3>, Tensor<B, 3>);
+
+/// [`Tapped`] with each tap apart, `[1, t, hidden]`.
+type Streams<B> = (Tensor<B, 3>, Vec<Tensor<B, 3>>);
 
 impl<B: Backend> Glimmer<B> {
     /// The architecture `config` describes, its first `depth` layers, with its initialiser's
@@ -529,7 +570,13 @@ impl<B: Backend> Glimmer<B> {
 
     /// The normed embedding `[1, t, hidden]` of `tokens` (`[1, t]`), in `dtype`.
     pub fn embed(&self, tokens: Tensor<B, 2, Int>, dtype: DType) -> Tensor<B, 3> {
-        Norm::unscaled(self.config.eps).forward(self.embed_tokens.forward(tokens).cast(dtype))
+        Norm::unscaled(self.config.eps).forward(self.table_rows(tokens, dtype))
+    }
+
+    /// The table's own rows `[1, t, hidden]` of `tokens` (`[1, t]`), in `dtype`: [`Glimmer::embed`]
+    /// before its norm, which is what the draft's block reads ([`dflash`]).
+    pub fn table_rows(&self, tokens: Tensor<B, 2, Int>, dtype: DType) -> Tensor<B, 3> {
+        self.embed_tokens.forward(tokens).cast(dtype)
     }
 
     /// The rotary tables of positions `start..start + t` (every rotated layer shares the base).
@@ -547,14 +594,19 @@ impl<B: Backend> Glimmer<B> {
     /// The logits `[n, vocab]` of final hidden states `[n, hidden]` (after the last norm): the
     /// head, scaled, then soft-capped.
     pub fn logits(&self, hidden: Tensor<B, 2>) -> Tensor<B, 2> {
-        let [n, h] = hidden.dims();
         let cfg = &self.config;
-        project(hidden.reshape([1, n, h]), &self.lm_head)
-            .reshape([n, cfg.vocab])
+        self.head(hidden)
             .mul_scalar(cfg.output_multiplier)
             .div_scalar(cfg.logit_cap)
             .tanh()
             .mul_scalar(cfg.logit_cap)
+    }
+
+    /// The head's product alone, `[n, vocab]`, of hidden states `[n, hidden]`: neither scaled nor
+    /// capped.
+    pub fn head(&self, hidden: Tensor<B, 2>) -> Tensor<B, 2> {
+        let [n, h] = hidden.dims();
+        project(hidden.reshape([1, n, h]), &self.lm_head).reshape([n, self.config.vocab])
     }
 
     /// The final hidden states `[1, t, hidden]` (after the last norm, which follows the last layer
@@ -565,6 +617,37 @@ impl<B: Backend> Glimmer<B> {
         cache: &mut Cache<B>,
         dtype: DType,
     ) -> Tensor<B, 3> {
+        self.run(tokens, cache, &[], dtype).0
+    }
+
+    /// [`Glimmer::hidden`], and the residual stream leaving each of the layers `taps` (ascending),
+    /// `[t, taps, hidden]`, not normed: what the draft reads ([`dflash`]).
+    pub fn hidden_with_taps(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        cache: &mut Cache<B>,
+        taps: &[usize],
+        dtype: DType,
+    ) -> Tapped<B> {
+        self.check_taps(taps, self.depth());
+        let (x, tapped) = self.run(tokens, cache, taps, dtype);
+        (x, stack(tapped))
+    }
+
+    fn check_taps(&self, taps: &[usize], depth: usize) {
+        assert!(
+            taps.windows(2).all(|w| w[0] < w[1]) && taps.last().is_some_and(|&l| l < depth),
+            "taps {taps:?} of {depth} layers"
+        );
+    }
+
+    fn run(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        cache: &mut Cache<B>,
+        taps: &[usize],
+        dtype: DType,
+    ) -> Streams<B> {
         let cfg = &self.config;
         let [n, t] = tokens.dims();
         assert_eq!(n, 1, "one sequence at a time");
@@ -573,12 +656,16 @@ impl<B: Backend> Glimmer<B> {
         let device = tokens.device();
         let rope = self.rope(start, t, dtype, &device);
         let mut x = self.embed(tokens, dtype);
+        let mut tapped = Vec::with_capacity(taps.len());
         for (i, (layer, kv)) in self.layers.iter().zip(&mut cache.layers).enumerate() {
             let rope = cfg.rope_theta_of(i).map(|_| &rope);
             x = layer.forward(cfg, i, x, rope, start, kv);
+            if taps.contains(&i) {
+                tapped.push(x.clone());
+            }
         }
         cache.len += t;
-        self.norm.forward(x)
+        (self.norm.forward(x), tapped)
     }
 
     /// The logits `[1, vocab]` after the last of `tokens` (`[1, t]`), which are appended to
@@ -620,32 +707,94 @@ impl<B: Backend> Glimmer<B> {
         depth: usize,
         dtype: DType,
         device: &B::Device,
-        mut layer: impl FnMut(usize) -> Result<Layer<B>, LoadError>,
+        layer: impl FnMut(usize) -> Result<Layer<B>, LoadError>,
     ) -> Result<Vec<Tensor<B, 2>>, LoadError> {
+        let rows = sequences.iter().map(|s| s.len()).max().unwrap_or(1);
+        let runs = self.stream(sequences, depth, &[], rows, dtype, device, layer)?;
+        let logits = |(x, _): (Tensor<B, 3>, _)| {
+            let t = x.dims()[1];
+            self.logits(x.reshape([t, self.config.hidden]))
+        };
+        Ok(runs.into_iter().map(logits).collect())
+    }
+
+    /// [`Glimmer::hidden_with_taps`] of each of `sequences` through the first `depth` layers, each
+    /// read once, as [`Glimmer::streamed_logits_of`] reads them. A layer takes a sequence `rows`
+    /// positions at a time over its cache, which bounds the attention scores of a long sequence
+    /// (`rows x t` a head, not `t x t`); the head is left to the caller, since the logits of a long
+    /// sequence are 0.8 MB a position.
+    #[allow(clippy::too_many_arguments)]
+    pub fn streamed_with_taps(
+        &self,
+        sequences: &[&[i32]],
+        depth: usize,
+        taps: &[usize],
+        rows: usize,
+        dtype: DType,
+        device: &B::Device,
+        layer: impl FnMut(usize) -> Result<Layer<B>, LoadError>,
+    ) -> Result<Vec<Tapped<B>>, LoadError> {
+        self.check_taps(taps, depth);
+        let runs = self.stream(sequences, depth, taps, rows, dtype, device, layer)?;
+        Ok(runs.into_iter().map(|(x, t)| (x, stack(t))).collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stream(
+        &self,
+        sequences: &[&[i32]],
+        depth: usize,
+        taps: &[usize],
+        rows: usize,
+        dtype: DType,
+        device: &B::Device,
+        mut layer: impl FnMut(usize) -> Result<Layer<B>, LoadError>,
+    ) -> Result<Vec<Streams<B>>, LoadError> {
         let cfg = &self.config;
         assert!(depth <= cfg.layers, "{depth} of {} layers", cfg.layers);
+        assert!(rows >= 1);
         let mut runs: Vec<_> = sequences
             .iter()
             .map(|tokens| {
                 let t = tokens.len();
                 let ids = Tensor::from_data(TensorData::new(tokens.to_vec(), [1, t]), device);
-                (self.rope(0, t, dtype, device), self.embed(ids, dtype))
+                let rope = self.rope(0, t, dtype, device);
+                (rope, self.embed(ids, dtype), Vec::new())
             })
             .collect();
         for i in 0..depth {
             let one = layer(i)?;
-            for (rope, x) in &mut runs {
-                let mut kv = LayerCache::new(cfg, x.dims()[1], dtype, device);
-                let rope = cfg.rope_theta_of(i).map(|_| &*rope);
-                *x = one.forward(cfg, i, x.clone(), rope, 0, &mut kv);
+            for (rope, x, tapped) in &mut runs {
+                let t = x.dims()[1];
+                let mut kv = LayerCache::new(cfg, t, dtype, device);
+                if rows < t {
+                    kv.threads = std::thread::available_parallelism().map_or(1, usize::from);
+                }
+                let parts = (0..t)
+                    .step_by(rows)
+                    .map(|from| {
+                        let to = (from + rows).min(t);
+                        let rope = cfg.rope_theta_of(i).map(|_| rope.rows(from, to));
+                        let part = x.clone().slice([0..1, from..to, 0..cfg.hidden]);
+                        one.forward(cfg, i, part, rope.as_ref(), from, &mut kv)
+                    })
+                    .collect();
+                *x = Tensor::cat(parts, 1);
+                if taps.contains(&i) {
+                    tapped.push(x.clone());
+                }
             }
         }
-        let logits = |(_, x): (_, Tensor<B, 3>)| {
-            let t = x.dims()[1];
-            self.logits(self.norm.forward(x).reshape([t, cfg.hidden]))
-        };
-        Ok(runs.into_iter().map(logits).collect())
+        Ok(runs
+            .into_iter()
+            .map(|(_, x, tapped)| (self.norm.forward(x), tapped))
+            .collect())
     }
+}
+
+/// Streams `[1, t, hidden]` as `[t, streams, hidden]`.
+fn stack<B: Backend>(streams: Vec<Tensor<B, 3>>) -> Tensor<B, 3> {
+    Tensor::cat(streams, 0).swap_dims(0, 1)
 }
 
 impl<B: Backend> EagerDecoder<B> for Glimmer<B> {
@@ -957,7 +1106,8 @@ pub(crate) mod tests {
             );
             let folded = grouped_attention(q.clone(), k.clone(), v.clone(), m.clone(), scale);
             let want = repeated.into_data().to_vec::<f32>().unwrap();
-            let got = folded.into_data().to_vec::<f32>().unwrap();
+            let parted = parted_attention(q.clone(), k.clone(), v.clone(), m.clone(), scale, 3);
+            let got = [folded, parted].map(|x| x.into_data().to_vec::<f32>().unwrap());
             let hidden = m.clone().map_or(vec![false; t * l], |m| {
                 m.into_data().to_vec::<bool>().unwrap()
             });
@@ -970,7 +1120,14 @@ pub(crate) mod tests {
                 scale,
             );
             let mut worst = (0f64, 0f64);
-            for ((&a, &b), &limit) in got.iter().zip(&want).zip(&bound) {
+            let of = |g: &[f32]| {
+                g.iter()
+                    .copied()
+                    .zip(want.clone())
+                    .zip(bound.clone())
+                    .collect::<Vec<_>>()
+            };
+            for ((a, b), limit) in got.iter().flat_map(|g| of(g)) {
                 let diff = (a as f64 - b as f64).abs();
                 assert!(diff <= limit, "{heads} over {kv_heads}: {diff} > {limit}");
                 worst = (worst.0.max(diff), worst.1.max(diff / limit));

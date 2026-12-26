@@ -852,6 +852,17 @@ pub const WEIGHT_FILES: &[WeightFile] = &[
         sha256: "2d4f50d0d337945659503d0f6398e624cb38b7d43f9efb61272dac9851c6cff9",
         on_request: true,
     },
+    // muse-glimmer-1.5's DFlash-2 drafter, BF16, without an embedding or a head of its own
+    // (`tt_models::glimmer::dflash`, crates/tt-models/src/glimmer/README.md).
+    WeightFile {
+        model: "muse-glimmer-1.5-assistant",
+        repo: "meta-models/Muse-Glimmer-1.5-30B-assistant",
+        revision: "f8417c127ef82fd30337acd210ea2a89c9f9f65c",
+        file: "model.safetensors",
+        bytes: 5_544_328_424,
+        sha256: "8efd4ed1bdafd9f0b606a58a5c6d7fe36ae56cc0b64989140a0c5f1a8cbeecfa",
+        on_request: true,
+    },
 ];
 
 /// One pinned test image of the model ladder (`PINS.toml`, `[[weights.images]]`), fetched by

@@ -738,16 +738,37 @@ fn a_model_s_attention_is_one_op_within_the_products_fidelity() {
 /// sequence. Each sequence's rows are the exact softmax over the keys it sees, and not the other's.
 #[test]
 fn a_step_masks_each_sequence_s_keys_by_its_own_column() {
-    step_by_sequence::<32>();
+    // Sequence `s` has written its first keys.
+    let held = [1, 100, CACHE];
+    step_masks::<32>(1, move |s, _| held[s], burn_tt::BoundedBias::Sequence);
 }
 
 /// Four tile rows a sequence are its chain's four items: no two units read the same keys.
 #[test]
 fn a_sequence_s_tile_rows_read_its_keys_once() {
-    step_by_sequence::<128>();
+    let held = [1, 100, CACHE];
+    step_masks::<128>(1, move |s, _| held[s], burn_tt::BoundedBias::Sequence);
 }
 
-fn step_by_sequence<const ROWS: usize>() {
+/// A step of several rows a sequence, each seeing one key more than the last: a bias column a row of
+/// a tile, whether a sequence's tile rows are chains of their own (two of them) or one's items (four).
+#[test]
+fn a_step_masks_each_row_of_a_tile_by_its_own_column() {
+    let held = [1, 100, CACHE - 32];
+    let seen = move |s: usize, r: usize| held[s] + r % 32;
+    step_masks::<64>(32, seen, burn_tt::BoundedBias::Tile);
+    step_masks::<128>(32, seen, burn_tt::BoundedBias::Tile);
+}
+
+/// Three sequences' queries over caches of their own, row `r` of sequence `s` seeing the first
+/// `seen(s, r)` keys by column `s columns + r % columns` of the bias: against the exact softmax. The
+/// control takes sequence 0's rows for sequence 1's. No two units read the same keys but where a
+/// sequence's two tile rows are chains of their own (`attention_bounded::shape_of_rows`).
+fn step_masks<const ROWS: usize>(
+    columns: usize,
+    seen: impl Fn(usize, usize) -> usize + Copy,
+    kind: fn(Tensor<Tt, 2>) -> burn_tt::BoundedBias<Tt>,
+) {
     const SEQUENCES: usize = 3;
     let config = Config {
         budget: BUDGET,
@@ -763,12 +784,10 @@ fn step_by_sequence<const ROWS: usize>() {
             let q = values(11, SEQUENCES * ROWS * D, 1.5);
             let k = values(12, SEQUENCES * CACHE * D, 1.0);
             let v = values(13, SEQUENCES * CACHE * DV, 2.0);
-            // Sequence `s` has written its first `held[s]` positions.
-            let held = [1, 100, CACHE];
             let want = |masked_as: usize| -> Vec<f64> {
                 let row = |s: usize, r: usize| {
                     let (mut o, mut l) = ([0f64; DV], 0f64);
-                    for key in 0..held[if s == 0 { masked_as } else { s }] {
+                    for key in 0..seen(if s == 0 { masked_as } else { s }, r) {
                         let at = (s * CACHE + key) * D;
                         let score: f64 = (0..D)
                             .map(|i| f64::from(q[(s * ROWS + r) * D + i]) * f64::from(k[at + i]))
@@ -788,20 +807,20 @@ fn step_by_sequence<const ROWS: usize>() {
             };
             let bias: Vec<f32> = (0..CACHE)
                 .flat_map(|key| {
-                    held.map(|h| match key < h {
-                        true => 0.0,
-                        false => burn_tt::BOUNDED_MASKED,
+                    (0..SEQUENCES * columns).map(move |c| {
+                        match key < seen(c / columns, c % columns) {
+                            true => 0.0,
+                            false => burn_tt::BOUNDED_MASKED,
+                        }
                     })
                 })
                 .collect();
-            let bias = TensorData::new(bias, [CACHE, SEQUENCES]).convert_dtype(DType::BF16);
+            let bias =
+                TensorData::new(bias, [CACHE, SEQUENCES * columns]).convert_dtype(DType::BF16);
             let keys = burn_tt::BoundedKeys {
                 k: upload(k.clone(), [SEQUENCES, 1, CACHE, D], DType::BF16),
                 v: upload(v.clone(), [SEQUENCES, 1, CACHE, DV], DType::BF16),
-                bias: Some(burn_tt::BoundedBias::Sequence(Tensor::from_data(
-                    bias,
-                    (&device, DType::BF16),
-                ))),
+                bias: Some(kind(Tensor::from_data(bias, (&device, DType::BF16)))),
             };
             let queries = upload(q.clone(), [SEQUENCES, 1, ROWS, D], DType::F32);
             let before = copies();
@@ -809,7 +828,11 @@ fn step_by_sequence<const ROWS: usize>() {
             assert_eq!(y.dims(), [SEQUENCES, 1, ROWS, DV]);
             let got: Vec<f32> = y.into_data().to_vec().unwrap();
             assert_eq!(burn_tt::attention_fallbacks_named(), Vec::<String>::new());
-            assert_eq!(copies(), before, "units read the same keys");
+            assert_eq!(
+                copies() > before,
+                ROWS == 64,
+                "{ROWS} rows: whose keys units read"
+            );
             let e = worst(&got, &want(0));
             println!("three sequences: within {e:e} of the exact softmax");
             let other = worst(&got, &want(1));

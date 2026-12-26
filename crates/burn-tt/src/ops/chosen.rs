@@ -90,6 +90,74 @@ pub fn wide_top_k_ids<B: Backend>(
     cast(Tensor::<TtBackend, 2, Int>::from_primitive(ids))
 }
 
+/// How many of a row's elements [`top_k_pairs`] gives.
+pub const TOP_PAIRS: usize = tt_kernels::sfpu::topk::MAX_K;
+
+/// Each row's [`TOP_PAIRS`] largest elements of `x` (`[rows, cols]`, F32) **with** their places, as
+/// `[rows, 2 TOP_PAIRS]` F32: the values best first, then their places, whole numbers, in that order
+/// (`Session::top_k_pairs`). The order is [`super::top_k_ids`]'. A value is the element but for `-0`
+/// (`+0`) and a NaN (the positive quiet one). For a caller that wants the values: a gather by
+/// `top_k_ids` lays a wide row's every element out again. `None` on another backend, for a narrower
+/// or longer row (places are exact to `2^24`), or not F32: the caller composes it.
+pub fn top_k_pairs<B: Backend>(x: &Tensor<B, 2>) -> Option<Tensor<B, 2>> {
+    let [_, cols] = x.dims();
+    let fits = (TOP_PAIRS..=1 << 24).contains(&cols);
+    fits.then(|| pairs(x, false)).flatten()
+}
+
+/// The best [`TOP_PAIRS`] of every row's results of [`top_k_pairs`] side by side, in its form: `x` is
+/// `[rows, n 2 TOP_PAIRS]`, `n` 2 or more, no place named twice in a row. A row split over cards,
+/// each part's places counted from the whole row's start. `None` where [`top_k_pairs`] is.
+pub fn top_k_of_pairs<B: Backend>(x: &Tensor<B, 2>) -> Option<Tensor<B, 2>> {
+    let [_, cols] = x.dims();
+    let fits = cols >= 4 * TOP_PAIRS && cols % (2 * TOP_PAIRS) == 0;
+    fits.then(|| pairs(x, true)).flatten()
+}
+
+fn pairs<B: Backend>(x: &Tensor<B, 2>, of_pairs: bool) -> Option<Tensor<B, 2>> {
+    let [rows, _] = x.dims();
+    if rows == 0 || x.dtype() != DType::F32 {
+        return None;
+    }
+    // In `Tt`'s fusion stream: one custom op, run on `TtBackend` where the stream reaches it.
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
+        let x: Tensor<crate::Tt, 2> = cast(x.clone())?;
+        let out = crate::fusion::custom::register(
+            "burn-tt:top_k_pairs",
+            vec![float(x)?],
+            &[(Shape::new([rows, 2 * TOP_PAIRS]), DType::F32)],
+            std::sync::Arc::new(move |desc, h| {
+                let ([x], [out]) = desc.as_fixed::<1, 1>();
+                let x = h.get_float_tensor::<TtBackend>(x);
+                let x = Tensor::<TtBackend, 2>::from_primitive(TensorPrimitive::Float(x));
+                let y = pairs(&x, of_pairs).expect("pairs the stream took");
+                h.register_float_tensor::<TtBackend>(&out.id, float(y).expect("F32 pairs"));
+            }),
+        );
+        let out = TensorPrimitive::Float(out.into_iter().next()?);
+        return cast(Tensor::<crate::Tt, 2>::from_primitive(out));
+    }
+    if TypeId::of::<B>() != TypeId::of::<TtBackend>() {
+        return None;
+    }
+    let x = float(cast::<_, Tensor<TtBackend, 2>>(x.clone())?)?;
+    if !x.is_stored_f32() || !crate::server::supports_dram(x.device) {
+        return None;
+    }
+    let device = x.device;
+    let _op = crate::report::enter("topk/pairs", true);
+    let d = super::plain_dram(&x);
+    let (id, dims) = crate::server::top_k_pairs(device, d.buffer.id, rows, of_pairs);
+    drop(d);
+    crate::report::made(true);
+    let shape = Shape::new([rows, 2 * TOP_PAIRS]);
+    let y = super::device_result_shaped(device, id, dims, shape, DType::F32);
+    cast(Tensor::<TtBackend, 2>::from_primitive(
+        TensorPrimitive::Float(y),
+    ))
+}
+
 /// Blocks of `block` rows (1, 2, 4, 8 or 16) of `table` (`[rows, cols]`): rows `i block ..` of the
 /// `[n block, cols]` result are `table`'s from `ids[i] block` on, in `table`'s dtype, F32 or BF16
 /// (`Session::select_row_blocks`). Only those rows are read, each block in one piece a face, however

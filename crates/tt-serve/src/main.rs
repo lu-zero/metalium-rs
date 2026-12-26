@@ -54,9 +54,10 @@ OPTIONS:
   --keep-host <GB>     the host's memory for them as well, taken as they come: what the cards have no more
                        room for comes back from there instead of being read again (default: a quarter
                        of what is available at the start; 0: none; not `tp:`, but for muse-glimmer)
-  --guess <on|off>     guess tokens with the model's own layer for it and check them several at a
-                       time: the model's own choices in fewer passes, for 2 GB more on one card
-                       (qwen4's default; only qwen4)
+  --guess <on|off|n>   guess a request's next tokens and have the model check them, n tokens a pass: the
+                       model's own choices in fewer passes (on for qwen4, by its own layer for it, 2 GB
+                       on one card; and for muse-glimmer, by its draft model: 8 a pass, or 4 or 16;
+                       `fetch-weights --model muse-glimmer-1.5-assistant`)
   --bind <addr>        the address to listen on (default 127.0.0.1:8000)
   --grace <seconds>    how long replies under way may go on once the server is stopped (Ctrl-C or
                        SIGTERM; default 30); a second signal ends them at once
@@ -77,6 +78,14 @@ OPTIONS:
                        files, the cards' devices, the address
   --help               this text
 ";
+
+/// `--guess`.
+enum Guess {
+    Default,
+    On,
+    Off,
+    By(usize),
+}
 
 struct Args {
     config: EngineConfig,
@@ -113,7 +122,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut experts = Format::Bfp8;
     let mut slots = None;
     let (mut keep, mut keep_host) = (None, None);
-    let mut guess = None;
+    let mut guess = Guess::Default;
     let mut policy = Policy::default();
     let mut bind: SocketAddr = "127.0.0.1:8000".parse().expect("a literal address");
     let mut grace = Duration::from_secs(30);
@@ -181,11 +190,15 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
                 }
             }
             "--guess" => {
-                guess = Some(match value()?.as_str() {
-                    "on" => true,
-                    "off" => false,
-                    v => return Err(format!("--guess {v}: on or off")),
-                })
+                let v = value()?;
+                guess = match v.as_str() {
+                    "on" => Guess::On,
+                    "off" => Guess::Off,
+                    n => Guess::By(
+                        n.parse()
+                            .map_err(|_| format!("--guess {v}: on, off or a count"))?,
+                    ),
+                }
             }
             "--bind" => {
                 let v = value()?;
@@ -231,6 +244,12 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let cards = cards.unwrap_or_else(|| model.default_cards());
     let asked = max_len.unwrap_or(model.default_max_len());
     let chunks = chunks.or_else(|| model.default_chunks(&cards, asked));
+    let block = match guess {
+        Guess::Default => model.blocks().first().copied(),
+        Guess::On => Some(model.blocks().first().copied().unwrap_or(0)),
+        Guess::Off => None,
+        Guess::By(n) => Some(n),
+    };
     let config = EngineConfig {
         model,
         cards,
@@ -241,7 +260,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         policy,
         keep,
         keep_host,
-        guess: guess.unwrap_or(model.guesses()),
+        guess: block,
     }
     .with_whole_chunks();
     config.check()?;
