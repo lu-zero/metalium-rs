@@ -28,9 +28,11 @@ from KV pages to weight pages.
 - [ ] **L1**: f32 CPU forward on burn-flex/tt-dummy from the validated plan;
   determinism, prefill == decode, MTP greedy == plain greedy (the burn-vllm
   ledger's L1).
-- [ ] **Loader**: sharded safetensors read (`load_mapped_shards`) with the
-  inventory gate as its precondition; FP8-block dequant (ue8m0 scales) and MXFP4
-  expert unpack at repack time.
+- [x] **Loader** (`weights.rs`): mmap'd sharded safetensors read with the
+  inventory gate as its precondition; `fp8_dequant` (BF16 E4M3 fake-quant times
+  F32 UE8M0 qscale per 32-block) and `mxfp4_dequant` (U8 E2M1 nibbles low-first
+  times E8M0 scale per 32) verified against the real checkpoint. Dequant stays at
+  repack/stream time; nothing is held twice.
 - [ ] **KV ring + NVMe staging**: the GDDR KV ring with stable slots in burn-tt
   and the host staging bridge (`mflashkv-rs` → `Kmd::pin_host` → `dram_write`),
   exactly the proposal's build list; NemoChonk's fp8 KV cache is the first

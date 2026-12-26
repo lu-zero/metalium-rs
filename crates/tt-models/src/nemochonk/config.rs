@@ -13,7 +13,7 @@ use super::CheckpointError;
 pub(crate) fn range_err(field: impl Into<String>, expected: &'static str) -> CheckpointError {
     CheckpointError::Metadata {
         field: field.into(),
-        expected,
+        expected: expected.to_owned(),
     }
 }
 
@@ -69,14 +69,14 @@ pub struct MtpConfig {
 impl NemoChonkConfig {
     /// Read and parse `<dir>/params.json`-style JSON from a string.
     pub fn from_json_str(json: &str) -> Result<Self, CheckpointError> {
-        serde_json::from_str(json).map_err(|e| CheckpointError::Json(None, e))
+        serde_json::from_str(json).map_err(|e| CheckpointError::Json(None, e.to_string()))
     }
 
     /// Read and parse a `params.json` file.
     pub fn from_path(path: &Path) -> Result<Self, CheckpointError> {
         let bytes = std::fs::read(path).map_err(|e| CheckpointError::Io(path.to_path_buf(), e))?;
         serde_json::from_slice(&bytes)
-            .map_err(|e| CheckpointError::Json(Some(path.to_path_buf()), e))
+            .map_err(|e| CheckpointError::Json(Some(path.to_path_buf()), e.to_string()))
     }
 
     /// The layer slots whose DSA indexer shares its weights: `dsa.sharing` as a

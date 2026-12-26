@@ -35,14 +35,14 @@ pub struct TensorIndex {
 impl TensorIndex {
     /// Parse an index from a JSON string.
     pub fn from_json_str(json: &str) -> Result<Self, CheckpointError> {
-        serde_json::from_str(json).map_err(|e| CheckpointError::Json(None, e))
+        serde_json::from_str(json).map_err(|e| CheckpointError::Json(None, e.to_string()))
     }
 
     /// Read and parse an index file.
     pub fn from_path(path: &Path) -> Result<Self, CheckpointError> {
         let bytes = std::fs::read(path).map_err(|e| CheckpointError::Io(path.to_path_buf(), e))?;
         serde_json::from_slice(&bytes)
-            .map_err(|e| CheckpointError::Json(Some(path.to_path_buf()), e))
+            .map_err(|e| CheckpointError::Json(Some(path.to_path_buf()), e.to_string()))
     }
 
     /// Open `<dir>/consolidated.safetensors.index.json`.

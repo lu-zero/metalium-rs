@@ -14,6 +14,7 @@
 
 pub mod config;
 pub mod inventory;
+pub mod weights;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -27,12 +28,9 @@ pub enum CheckpointError {
     /// A file could not be read.
     Io(PathBuf, std::io::Error),
     /// A JSON file did not parse.
-    Json(Option<PathBuf>, serde_json::Error),
+    Json(Option<PathBuf>, String),
     /// A metadata field is out of its expected range; names the field and what was expected.
-    Metadata {
-        field: String,
-        expected: &'static str,
-    },
+    Metadata { field: String, expected: String },
     /// A tensor the plan implies is not in the index.
     MissingTensor { name: String },
     /// Index tensors no plan consumes.
