@@ -16,7 +16,7 @@ Host access to one Blackhole chip, written against the `Transport` trait, so tha
 | `telemetry` | The ARC's table: `chip_telemetry`, and `tensix_grid`, the tiles this chip really has |
 | `core_control` | Loading, starting, stopping and parking the RISC-V cores; their status words and `pc` snapshots |
 | `dram`, `ethernet` | GDDR channels by `DramRange`; Ethernet tiles, link state, RISCV E1 |
-| `arc_msg`, `trace` | Messages to the ARC; a tile's timestamper buffer |
+| `arc_msg`, `trace` | Messages to the ARC; a tile's timestamper buffer (whole 16-byte events inside L1, anything else is refused) and cycle counter |
 
 ## Test
 

@@ -26,7 +26,7 @@ pub const IDX: u32 = L1 + 0x3_D000;
 const BASE: u64 = 64 << 20;
 const SPAN: usize = 16 << 20;
 pub const FACE_ROW: u32 = 64;
-pub const BFP8: u32 = 1152;
+pub const BFP8: u32 = tt_isa::format::TileFormat::BFP8.slot_bytes() as u32;
 const DATA: u32 = tt_isa::dm::TILE_DATA as u32;
 const SLOT: u32 = tt_isa::dm::TILE_SLOT as u32;
 

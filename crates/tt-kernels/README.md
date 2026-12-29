@@ -67,7 +67,7 @@ op](../../docs/guide/adding-an-op.md).
 
 | Module | Holds |
 |---|---|
-| `link`, `mesh` | moves over Ethernet; two cards as one mesh |
+| `link`, `mesh` | moves over Ethernet; two cards, or a ring of more, as one mesh |
 | `shard`, `mesh_trace` | `Fabric`: a matmul split along its columns over cabled chips, and its traces |
 
 `atomics` and `source_banks` are guarded runners for diagnostics. Most feature modules add their own `impl Session`

@@ -4,7 +4,10 @@ title: "Hashed n-gram embedding tables stay host/SSD-resident"
 status: "accepted"
 affected_paths:
   - "crates/tt-models/src/qwen4/ple.rs"
-  - "crates/tt-models/src/generate.rs"
+  - "crates/tt-models/src/qwen4/ple/hash.rs"
+  - "crates/tt-models/src/qwen4/ple/table.rs"
+  - "crates/tt-models/src/generate/decoder.rs"
+  - "crates/tt-models/src/generate/host_rows.rs"
   - "crates/tt-tests/tests/ladder_support/mod.rs"
   - "crates/tt-models/src/qwen4/README.md"
 ---

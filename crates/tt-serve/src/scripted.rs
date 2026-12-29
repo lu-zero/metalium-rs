@@ -165,7 +165,7 @@ impl Decoder for Player {
         *self.reply.borrow_mut() = reply.map_err(|e| GenerateError::Refused(e.to_string()))?;
         self.prompt.set(held.len());
         let all = held.len();
-        eprintln!("tt-serve-scripted: a prompt of {all} tokens, {kept} of them held");
+        tracing::info!("a prompt of {all} tokens, {kept} of them held");
         Ok(Some(self.played(0)))
     }
 

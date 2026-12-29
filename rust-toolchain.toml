@@ -1,4 +1,4 @@
 [toolchain]
-channel = "stable"
+channel = "1.100.1"
 targets = ["riscv32im-unknown-none-elf"]
 components = ["rustfmt", "clippy", "llvm-tools"]

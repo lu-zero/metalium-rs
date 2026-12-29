@@ -10,11 +10,15 @@ Description=Language models on Tenstorrent cards (tt-serve)
 [Service]
 ExecStartPre=%h/.local/bin/tt-serve --config %E/tt-serve/config.toml --check
 ExecStart=%h/.local/bin/tt-serve --config %E/tt-serve/config.toml
-# A lost card, or a panic: the server says so and ends with an error.
+# A lost card, a panic or a kill can leave the cards so that no later server can use them: reset them, all
+# in one call. Not after a server that closed them, nor one that never opened them: the check failed (no
+# status), an option was wrong (2), systemd could not start it (2xx). `tt-smi -r` resets every card of the
+# machine; where some are another's, name this server's: `tt-smi -r 0000:01:00.0 0000:02:00.0`.
+ExecStopPost=/bin/sh -c 'case "$$SERVICE_RESULT/$$EXIT_STATUS" in success/*|*/|*/2|*/2??) ;; *) PATH="$$HOME/.tenstorrent-venv/bin:$$PATH" tt-smi -r ;; esac'
 Restart=on-failure
 RestartSec=30
-# Killed with its cards open it can leave them needing a reset. A stop waits for the replies under way
-# (--grace), then for the card call or the trace under way, then for the cards to close.
+# A stop waits for the replies under way (--grace), then for the card call or the trace under way, then for
+# the cards to close.
 KillMode=mixed
 TimeoutStopSec=15min
 # A model is loaded and traced before the server listens; systemd does not wait for that.

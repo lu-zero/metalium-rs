@@ -54,15 +54,15 @@ vulkan = []
 [dependencies]
 burn-tt = { workspace = true, optional = true }
 # Dev-only by classification (`xtask/src/ship.rs`): the ttsim engine lives here.
-tt-tests = { path = "../tt-tests", optional = true }
+tt-tests = { workspace = true, optional = true }
 burn-tensor = { workspace = true, optional = true }
 burn-flex = { workspace = true, optional = true }
 # `export_tests` makes the backward pass assert that checkpointing left nothing
 # behind. Only with `run`, so no other build of burn-autodiff turns it on.
-burn-autodiff = { version = "=0.21.0", default-features = false, features = ["std", "export_tests"], optional = true }
+burn-autodiff = { workspace = true, features = ["export_tests"], optional = true }
 burn-tensor-testgen = { workspace = true, optional = true }
 ctor = { workspace = true, optional = true }
-num-traits = { version = "0.2", default-features = false, features = ["libm"], optional = true }
+num-traits = { workspace = true, features = ["libm"], optional = true }
 
 [[test]]
 name = "tensor"
@@ -100,3 +100,6 @@ required-features = ["run"]
 name = "autodiff_bf16"
 path = "tests/autodiff_bf16.rs"
 required-features = ["run"]
+
+[lints]
+workspace = true

@@ -110,6 +110,19 @@ pub enum VcClass {
     Multicast = 0b10,
 }
 
+/// Virtual-channel mode of a window (`HostToDeviceTLBs.md:36`).
+///
+/// The class and buddy bit only have a meaning when `NOC_CMD_VC_STATIC` is set,
+/// so they live in the variant that sets it: a class without static VC, a buddy
+/// bit without static VC, or static VC without a class cannot be expressed.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum VcMode {
+    /// `NOC_CMD_VC_STATIC` clear: the NoC chooses the virtual channel.
+    Dynamic,
+    /// `NOC_CMD_VC_STATIC` set, with the class and the buddy bit.
+    Static { class: VcClass, buddy: bool },
+}
+
 /// What a window points at.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Target<N: NocId> {
@@ -135,10 +148,8 @@ pub struct TlbConfig<N: NocId> {
     pub base_address: u64,
     pub target: Target<N>,
     pub ordering: Ordering,
-    /// `NOC_CMD_VC_STATIC`.
-    pub static_vc: bool,
-    pub static_vc_buddy: bool,
-    pub static_vc_class: Option<VcClass>,
+    /// Virtual-channel mode: dynamic, or static with its class and buddy bit.
+    pub vc_mode: VcMode,
 }
 
 /// Why a window configuration could not be encoded.
@@ -195,9 +206,7 @@ impl<N: NocId> TlbConfig<N> {
             base_address,
             target: Target::Unicast(target),
             ordering: Ordering::StrictAxi,
-            static_vc: false,
-            static_vc_buddy: false,
-            static_vc_class: None,
+            vc_mode: VcMode::Dynamic,
         }
     }
 
@@ -264,10 +273,13 @@ impl<N: NocId> TlbConfig<N> {
 
         place(&mut words, f_noc, 1, N::INDEX as u64);
         place(&mut words, f_ord, 2, self.ordering as u64);
-        place(&mut words, f_svc, 1, self.static_vc as u64);
-        place(&mut words, f_buddy, 1, self.static_vc_buddy as u64);
-        if let Some(class) = self.static_vc_class {
-            place(&mut words, f_class, 2, class as u64);
+        match self.vc_mode {
+            VcMode::Dynamic => {}
+            VcMode::Static { class, buddy } => {
+                place(&mut words, f_svc, 1, 1);
+                place(&mut words, f_buddy, 1, buddy as u64);
+                place(&mut words, f_class, 2, class as u64);
+            }
         }
         Ok(words)
     }
@@ -472,9 +484,7 @@ mod tests {
                 end: c(4, 5),
             },
             ordering: Ordering::StrictAxi,
-            static_vc: false,
-            static_vc_buddy: false,
-            static_vc_class: None,
+            vc_mode: VcMode::Dynamic,
         };
         let w = cfg.encode(WindowKind::TwoMib).unwrap();
         assert_eq!((w[1] >> 11) & 0x3F, 4, "x_end");
@@ -499,13 +509,40 @@ mod tests {
                 end: c(63, 63),
             },
             ordering: Ordering::CountedWrites,
-            static_vc: true,
-            static_vc_buddy: true,
-            static_vc_class: Some(VcClass::Multicast),
+            vc_mode: VcMode::Static {
+                class: VcClass::Multicast,
+                buddy: true,
+            },
         };
         let w = cfg.encode(WindowKind::TwoMib).unwrap();
         assert_eq!((w[2] >> 8) & 1, 0, "linked (bit 72) must stay clear");
         let w = cfg.encode(WindowKind::FourGib).unwrap();
         assert_eq!((w[1] >> 29) & 1, 0, "linked (bit 61) must stay clear");
+    }
+
+    #[test]
+    fn vc_mode_sets_the_static_fields_together() {
+        let mut cfg = TlbConfig::unicast(0, c(1, 1));
+
+        // Dynamic VC leaves all three fields clear.
+        let w = cfg.encode(WindowKind::TwoMib).unwrap();
+        assert_eq!((w[2] >> 9) & 1, 0, "static_vc at bit 73 = word2 bit 9");
+        assert_eq!((w[2] >> 11) & 1, 0, "buddy at bit 75 = word2 bit 11");
+        assert_eq!((w[2] >> 12) & 3, 0, "class at bit 76 = word2 bit 12");
+
+        cfg.vc_mode = VcMode::Static {
+            class: VcClass::Unicast1,
+            buddy: true,
+        };
+        let w = cfg.encode(WindowKind::TwoMib).unwrap();
+        assert_eq!((w[2] >> 9) & 1, 1, "static_vc");
+        assert_eq!((w[2] >> 11) & 1, 1, "buddy");
+        assert_eq!((w[2] >> 12) & 3, VcClass::Unicast1 as u32, "class");
+
+        // The 4 GiB layout places them elsewhere: svc at 62, buddy at 64, class at 65.
+        let w = cfg.encode(WindowKind::FourGib).unwrap();
+        assert_eq!((w[1] >> 30) & 1, 1, "static_vc");
+        assert_eq!(w[2] & 1, 1, "buddy");
+        assert_eq!((w[2] >> 1) & 3, VcClass::Unicast1 as u32, "class");
     }
 }

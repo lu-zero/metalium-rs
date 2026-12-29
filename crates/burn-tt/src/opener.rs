@@ -9,11 +9,16 @@
 //! [`set_default_engine`](crate::set_default_engine); nothing shipped names it.
 
 use tt_kernels::link::Link;
+use tt_kernels::mesh::{MeshError, RingTopology};
 use tt_kernels::session::{Session, SessionError, TileChoice};
 
 use crate::error::TtError;
+use crate::mesh_group::mesh_err;
 use crate::registry::{EngineFactory, TtConfig};
 use crate::TtDevice;
+
+/// How long a card's links have to come up after a reset.
+const LINKS_UP: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Opens card sessions for the card engines.
 pub trait CardOpener: Clone + Send + Sync + 'static {
@@ -32,6 +37,29 @@ pub trait CardOpener: Clone + Send + Sync + 'static {
         b: &mut Session<Self::Transport>,
     ) -> Result<[Link; 2], TtError> {
         discover_links(cards, a, b)
+    }
+
+    /// How `cards`, in the order they are to be neighbours, are joined
+    /// (`tt_kernels::mesh::RingTopology`): a pair by [`CardOpener::links`]; a ring as found on the
+    /// cards, waiting up to 10 s for every link it needs.
+    fn topology(
+        &self,
+        cards: &[u16],
+        sessions: &mut [Session<Self::Transport>],
+    ) -> Result<RingTopology, TtError> {
+        if let ([a, b], [x, y]) = (cards, &mut *sessions) {
+            let cables = self.links([*a, *b], x, y)?.map(|l| (0, 1, l));
+            return RingTopology::new(cards, &cables).map_err(mesh_err);
+        }
+        let started = std::time::Instant::now();
+        loop {
+            match RingTopology::discover(cards, sessions) {
+                Err(MeshError::Topology(_)) if started.elapsed() < LINKS_UP => {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                found => return found.map_err(mesh_err),
+            }
+        }
     }
 
     /// A mesh of cards' engine ([`Topology::Cards`](crate::Topology::Cards)): the driver's only,
@@ -97,7 +125,7 @@ pub(crate) fn discover_links<T: tt_device::Transport>(
         if found.len() >= 2 {
             return Ok([found[0], found[1]]);
         }
-        if started.elapsed() > std::time::Duration::from_secs(10) {
+        if started.elapsed() > LINKS_UP {
             return Err(TtError::Device(format!(
                 "tensor parallelism: {} of 2 links between cards {} and {} up after 10 s \
                  (a link that stays down needs both cards reset in one call, \

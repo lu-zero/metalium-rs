@@ -88,9 +88,22 @@ const _: () = assert!(AHEAD_CHUNK >= l1::roles::BASE[2] + l1::roles::SLOT);
 const _: () = assert!(AHEAD_CHUNK + dm::TRACE_CHUNK_ENTRIES as u64 * dm::ENTRY_BYTES <= dm::LIST);
 const _: () = assert!(NC_WAITS + NC_WAIT_WORDS * 4 <= mailbox::PROBE_SCRATCH);
 
+/// A core's wait reason ([`WAIT_REASON`]) while it waits for `action` on `stream`: 1 to 4 on the
+/// input, 9 to 12 on the output, 17 to 20 on the transfers.
+pub const fn stream_wait(stream: Stream, action: Action) -> u32 {
+    1 + action.word() + 8 * stream.word()
+}
+
+/// B's wait reason ([`WAIT_REASON`]) while a `RELEASED` entry waits for `which`: 24 to 26.
+pub const fn release_wait(which: Release) -> u32 {
+    24 + which.word()
+}
+
+/// A role's wait reason ([`WAIT_REASON`]) while it waits for the other two to retire a batch.
+pub const RETIRE_WAIT: u32 = 32;
+
 /// A mover's wait reason ([`WAIT_REASON`]) while it waits on a cross-core channel's credit word
-/// (`dm::op::WAIT_CREDIT`). The in-core streams' are 1 to 20, a release's 24 to 26 and a role's
-/// retirement 32.
+/// (`dm::op::WAIT_CREDIT`).
 pub const CREDIT_WAIT: u32 = 40;
 
 /// A mover's wait reason ([`WAIT_REASON`]) while it waits for its multicasts' write

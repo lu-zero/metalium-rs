@@ -48,19 +48,24 @@ If ttsim refuses an instruction the operation needs, the simulator line is waive
 | Piece | Where |
 |---|---|
 | Encoding, register, numeric port | `crates/tt-isa/src/` |
-| An element-wise SFPU operation | a number in `kind_sfpu` and its program in `crates/tt-kernels/src/sfpu/ops.rs`; it then runs through the shared element-wise builder |
+| An element-wise SFPU operation | a number in `crates/tt-kernels/src/sfpu/ops/kind_sfpu.rs`, its element types and operands in `sfpu/ops.rs`, its program in the module of `sfpu/ops/` for its family (`exact.rs`, `trig.rs`, ...) and its arm in `sfpu/ops/dispatch.rs`; it then runs through the shared element-wise builder |
 | Another kernel | a module of `crates/tt-kernels/src/`: the role programs, the jobs (B's reads, T0/T1/T2, NC's writes), and a `Session` method |
 | L1 buffers and semaphores | declared through `tt_kernels::l1::Requirements`; fixed regions are `tt_isa::l1` |
-| Padding rules | `impl OpPadding` beside the kernel (`crates/tt-kernels/src/tensor.rs`) |
-| The engine call | the `Engine` trait in `crates/burn-tt/src/server.rs`, implemented by `CardEngine` |
-| The Burn method | `crates/burn-tt/src/ops.rs` or a module of `ops/` |
+| Padding rules | `impl OpPadding` beside the kernel; the trait and the common rules are in `crates/tt-kernels/src/tensor/padding.rs` |
+| The engine call | the `Engine` trait in `crates/burn-tt/src/server/engine.rs`, implemented by `CardEngine` in `server/card/engine.rs` over a `DramBuffers` method in `server/buffers/`; the function that queues it in `server/client/` |
+| The Burn method | a module of `crates/burn-tt/src/ops/`: `float.rs` and `float/`, `int.rs`, `bool.rs`, `module.rs`, `activation.rs`, or the operation's own |
 | Routing | `OVERRIDDEN` in `xtask/src/gen_burn.rs`, then `cargo xtask gen-burn-ops` and `cargo xtask burn-coverage` |
 | Status of a method that always refuses | a `[-]` reason in `xtask/src/burn_coverage.rs` |
-| Smoke entry | `SMOKE` in `xtask/src/silicon.rs` |
+| Smoke entry | `SMOKE` in `xtask/src/silicon/smoke.rs` |
 
 An operation no Burn trait names is a function of `burn-tt` that takes `Tensor<B, D>` and returns `None` for what it
 does not take, so that a model can compose instead (`burn_tt::rms_norm`, `top_k_ids`). On `Fusion<TtBackend>` it is a
 custom operation or a fuser: [kernel-fusion.md](kernel-fusion.md).
+
+An op's jobs run on different units and nothing orders them: the barrier comes after the op. Steps that read what an
+earlier one wrote go in the same job, or in a second op. ttsim runs the units in turn and hides the mistake, so a debug
+build refuses an op one unit of which reads GDDR that another writes; gate a new op on several units
+(`TileChoice::Count`), not only on one.
 
 The jobs the shared builders emit are pinned word for word in `crates/tt-kernels/golden/`. A deliberate change is
 re-blessed with `TT_BLESS=1 cargo test -p tt-kernels golden`; look at the full dump under `target/tile_op_golden/`
@@ -81,6 +86,15 @@ them unrepresentable or refuses them, and a new helper must do the same:
 
 Establish every piece of state the kernel uses. Silicon keeps configuration between programs and processes; the
 simulator starts clean, so a missing write passes there.
+
+### GDDR held by handles
+
+A `DramTensor` holds its slots until its last handle is dropped, so an op may fail at any `?` and keep nothing
+([ADR 0010](../adr/0010-a-tensor-holds-its-gddr-until-its-last-handle-drops.md)). Drop a temporary, or `Session::free`
+it, once the ops that use it are queued: its slots wait for them and for any trace. Do not store a `DramTensor` in the
+session on behalf of another tensor: a `WeakTensor` or `Slots` does not keep that one alive. An op over two cards undoes
+both where one refuses (`TpEngine::each`, `crates/burn-tt/src/tp/run.rs`). Add an op of several allocations to `step480_failed_ops_keep_nothing`, which
+refuses each of them in turn.
 
 ### Padding declared
 

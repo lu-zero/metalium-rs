@@ -13,7 +13,10 @@ tt-kernels.workspace = true
 tt-firmware-images.workspace = true
 burn-tt.workspace = true
 serde = { workspace = true, features = ["std"] }
-serde_json = "1"
+serde_json.workspace = true
 
 [dev-dependencies]
 burn-tensor.workspace = true
+
+[lints]
+workspace = true

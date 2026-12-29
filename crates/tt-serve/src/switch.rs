@@ -6,8 +6,9 @@
 //! stays while it answers, and until it has been idle for the `hold` or another has waited that long.
 //! From then on its own new requests wait too, behind the other's.
 //!
-//! A server is only ever asked to stop and then waited for, however long: killed, it leaves its cards in
-//! need of a reset.
+//! A server is only ever asked to stop and then waited for, however long: killed, it can leave its cards
+//! in need of a reset. After one that failed, the cards are reset before the next is started, where the
+//! switch was told how ([`Config::reset`]).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
@@ -32,7 +33,10 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{sleep, timeout, Instant};
 use tokio_stream::StreamExt;
+use tracing::{info, warn, Instrument, Span};
 
+use crate::log::Why;
+use crate::service::NOT_STARTED;
 use crate::stop::{Phase, Stop};
 
 /// What is served, and how.
@@ -46,6 +50,8 @@ pub struct Config {
     pub hold: Duration,
     /// How long a client that streams waits in silence for its model before it is told that it waits.
     pub silence: Duration,
+    /// The shell's command that resets the cards, after a server that ended with them open.
+    pub reset: Option<String>,
 }
 
 impl Config {
@@ -133,6 +139,9 @@ struct Keeper {
 /// How often what has changed is looked at.
 const LOOK: Duration = Duration::from_millis(100);
 
+/// How long the reset of the cards may take.
+const RESET: Duration = Duration::from_secs(300);
+
 impl Keeper {
     async fn run(mut self) -> Result<(), String> {
         let mut running: Option<Running> = None;
@@ -140,9 +149,10 @@ impl Keeper {
             self.take();
             if let Some(r) = &mut running {
                 if let Ok(Some(status)) = r.child.try_wait() {
-                    eprintln!("tt-serve-switch: {} ended by itself: {status}", r.model);
+                    warn!("{} ended by itself: {status}", r.model);
                     self.now.send_replace(None);
                     running = None;
+                    self.reset_after(status).await;
                     continue;
                 }
                 let (free, now, hold) = (r.free(), Instant::now(), self.config.hold);
@@ -165,7 +175,8 @@ impl Keeper {
                 if free && leaves && r.free() {
                     self.now.send_replace(None);
                     let r = running.take().expect("it runs");
-                    end(r.child, &r.model).await?;
+                    let status = end(r.child, &r.model).await?;
+                    self.reset_after(status).await;
                     continue;
                 }
             } else if let Some(first) = self.next() {
@@ -184,7 +195,8 @@ impl Keeper {
             while !r.free() && self.stop.phase() < Phase::Cut {
                 sleep(LOOK).await;
             }
-            end(r.child, &r.model).await?;
+            let status = end(r.child, &r.model).await?;
+            self.reset_after(status).await;
         }
         Ok(())
     }
@@ -206,7 +218,7 @@ impl Keeper {
     /// are told, and a stop is not waited out.
     async fn start(&mut self, model: &str) -> Result<Option<Running>, String> {
         let begun = Instant::now();
-        eprintln!("tt-serve-switch: starting {model}");
+        info!("starting {model}");
         let mut child = match self.spawn(model) {
             Ok(c) => c,
             Err(e) => {
@@ -218,7 +230,8 @@ impl Keeper {
             tokio::select! {
                 () = sleep(LOOK) => {}
                 () = self.stop.reached(Phase::Stopping) => {
-                    end(child, model).await?;
+                    let status = end(child, model).await?;
+                    self.reset_after(status).await;
                     return Ok(None);
                 }
             }
@@ -228,6 +241,7 @@ impl Keeper {
                     model,
                     &format!("{model} did not start ({status}): see the server's log"),
                 );
+                self.reset_after(status).await;
                 return Ok(None);
             }
             if healthy(self.config.inner).await {
@@ -236,7 +250,7 @@ impl Keeper {
         }
         let ready = Instant::now();
         let took = (ready - begun).as_secs_f64();
-        eprintln!("tt-serve-switch: {model} is there after {took:.0} s");
+        info!("{model} is there after {took:.0} s");
         self.now.send_replace(Some(model.to_owned()));
         Ok(Some(Running {
             model: model.to_owned(),
@@ -262,8 +276,28 @@ impl Keeper {
             .map_err(|e| format!("{}: {e}", c.server.display()))
     }
 
+    /// Reset the cards after a server that ended with `status`, unless it closed them or never had them.
+    async fn reset_after(&self, status: ExitStatus) {
+        if status.success() || status.code() == Some(NOT_STARTED) {
+            return;
+        }
+        let Some(command) = &self.config.reset else {
+            warn!("the cards may need a reset, and there is no --reset");
+            return;
+        };
+        info!("resetting the cards: {command}");
+        let mut shell = Command::new("sh");
+        let shell = shell.args(["-c", command]).kill_on_drop(true).status();
+        match timeout(RESET, shell).await {
+            Ok(Ok(s)) if s.success() => {}
+            Ok(Ok(s)) => warn!("the reset ended with {s}"),
+            Ok(Err(e)) => warn!("the reset: {e}"),
+            Err(_) => warn!("the reset took over {} s", RESET.as_secs()),
+        }
+    }
+
     fn refuse(&mut self, model: &str, why: &str) {
-        eprintln!("tt-serve-switch: {why}");
+        warn!("{why}");
         for a in std::mem::take(&mut self.waiting) {
             match a.model == model {
                 true => drop(a.leave.send(Err(why.to_owned()))),
@@ -276,14 +310,14 @@ impl Keeper {
 /// Ask `child` to stop, and wait until it has: its cards are then closed.
 async fn end(mut child: Child, model: &str) -> Result<ExitStatus, String> {
     let begun = Instant::now();
-    eprintln!("tt-serve-switch: stopping {model}");
+    info!("stopping {model}");
     // It is not waited for yet, so its number is still its own.
     if let Some(pid) = child.id() {
         let told = Command::new("kill")
             .args(["-TERM", &pid.to_string()])
             .status();
         if !told.await.is_ok_and(|s| s.success()) {
-            eprintln!("tt-serve-switch: {model} (process {pid}) could not be told to stop");
+            warn!("{model} (process {pid}) could not be told to stop");
         }
     }
     loop {
@@ -291,11 +325,11 @@ async fn end(mut child: Child, model: &str) -> Result<ExitStatus, String> {
             Ok(r) => {
                 let status = r.map_err(|e| format!("waiting for {model} to stop: {e}"))?;
                 let took = begun.elapsed().as_secs_f64();
-                eprintln!("tt-serve-switch: {model} stopped after {took:.0} s ({status})");
+                info!("{model} stopped after {took:.0} s ({status})");
                 return Ok(status);
             }
-            Err(_) => eprintln!(
-                "tt-serve-switch: still waiting for {model} to stop, after {} s",
+            Err(_) => info!(
+                "still waiting for {model} to stop, after {} s",
                 begun.elapsed().as_secs()
             ),
         }
@@ -401,7 +435,7 @@ fn said(kind: &str, message: &str) -> Value {
 }
 
 fn fault(status: StatusCode, kind: &str, message: &str) -> Response {
-    (status, Json(said(kind, message))).into_response()
+    Why(message.into()).of((status, Json(said(kind, message))).into_response())
 }
 
 /// The largest request taken; a server's own limit goes by its context.
@@ -446,7 +480,7 @@ async fn pass(State(f): State<Arc<Front>>, r: Request) -> Response {
     }
     let (tx, rx) = mpsc::channel::<Result<Bytes, axum::Error>>(16);
     let silence = f.config.silence;
-    tokio::spawn(async move {
+    let told = async move {
         // At once: that there is a stream says the server is there.
         if tx.send(Ok(idle(&path).into())).await.is_err() {
             return;
@@ -464,6 +498,12 @@ async fn pass(State(f): State<Arc<Front>>, r: Request) -> Response {
             }
         };
         if r.status() != StatusCode::OK {
+            // The client has had its 200 with the stream's beginning: only here is it told.
+            let status = r.status();
+            match r.extensions().get::<Why>() {
+                Some(Why(why)) => warn!("refused in its stream: {status}: {why}"),
+                None => warn!("refused in its stream, by the model's server: {status}"),
+            }
             let why = to_bytes(r.into_body(), 1 << 20).await.unwrap_or_default();
             let why = serde_json::from_slice(&why).unwrap_or(Value::Null);
             let _ = tx.send(Ok(failed(&path, &why).into())).await;
@@ -475,7 +515,8 @@ async fn pass(State(f): State<Arc<Front>>, r: Request) -> Response {
                 return;
             }
         }
-    });
+    };
+    tokio::spawn(told.instrument(Span::current()));
     let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
     ([(CONTENT_TYPE, "text/event-stream")], body).into_response()
 }

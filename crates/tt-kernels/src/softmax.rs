@@ -17,7 +17,7 @@
 //! kernel (`Step::Kernel::half`). A statistic's unfolded accumulator stays in L1 between chunks
 //! (packed raw, unpacked raw, as `reduce::continuation_roles` carries it through GDDR), and the
 //! statistics stay in L1 for the passes after. A pass starts in the half the last one ended in,
-//! so its blocks begin a new packet (`session::execution_groups` joins only alternating halves):
+//! so its blocks begin a new packet (`session::linking::execution_groups` joins only alternating halves):
 //! B starts it only once NC has written the last pass's output, which pass 2 and 3 read back.
 
 use std::sync::Arc;

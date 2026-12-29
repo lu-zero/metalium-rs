@@ -12,7 +12,7 @@ pub struct Mapping {
     len: usize,
 }
 
-// The pointer is an MMIO aperture, not shared heap state; sending one between
+// SAFETY: the pointer is an MMIO aperture, not shared heap state; sending one between
 // threads is fine. It is deliberately not `Sync`: concurrent access to a TLB
 // window whose configuration another thread can retarget is exactly the race
 // `Device`'s `&mut self` exists to prevent.
@@ -25,6 +25,12 @@ impl Mapping {
     /// a multiplexing key the driver decodes (`memory.c:258-263`), not a byte
     /// offset into anything.
     pub fn new(fd: BorrowedFd<'_>, offset: u64, len: usize) -> std::io::Result<Self> {
+        let offset = libc::off_t::try_from(offset).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("mapping key {offset:#x} does not fit a file offset"),
+            )
+        })?;
         // SAFETY: a fresh anonymous-style mapping of a device file; the kernel
         // validates `offset` against its own table of mappable entities and
         // fails the call rather than handing back a bad pointer.
@@ -35,7 +41,7 @@ impl Mapping {
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED,
                 std::os::fd::AsRawFd::as_raw_fd(&fd),
-                offset as libc::off_t,
+                offset,
             )
         };
         if ptr == libc::MAP_FAILED {
@@ -55,7 +61,19 @@ impl Mapping {
         self.len == 0
     }
 
-    /// Copy `dst.len()` bytes out of the aperture at `offset`.
+    /// Panic unless `[offset, offset + len)` lies in the aperture: what every
+    /// raw access below relies on. The sum is checked, since a wrapped one
+    /// would pass for a small end.
+    fn assert_inside(&self, offset: usize, len: usize) {
+        assert!(
+            offset.checked_add(len).is_some_and(|end| end <= self.len),
+            "{len} bytes at {offset:#x} fall outside a mapping of {:#x} bytes",
+            self.len
+        );
+    }
+
+    /// Copy `dst.len()` bytes out of the aperture at `offset`. Panics past its
+    /// end.
     ///
     /// Volatile and, wherever alignment allows, dword-at-a-time. Neither is an
     /// optimisation: these are device registers, so the compiler may not elide,
@@ -63,7 +81,7 @@ impl Mapping {
     /// (the TLB configuration array, the NIU registers) are documented as
     /// dword-only. A `memcpy` would be free to split a dword into bytes.
     pub fn read(&self, offset: usize, dst: &mut [u8]) {
-        assert!(offset + dst.len() <= self.len);
+        self.assert_inside(offset, dst.len());
         let mut i = 0;
         while i < dst.len() {
             let at = offset + i;
@@ -80,9 +98,10 @@ impl Mapping {
         }
     }
 
-    /// Copy `src` into the aperture at `offset`. See [`Mapping::read`].
+    /// Copy `src` into the aperture at `offset`. Panics past its end. See
+    /// [`Mapping::read`].
     pub fn write(&self, offset: usize, src: &[u8]) {
-        assert!(offset + src.len() <= self.len);
+        self.assert_inside(offset, src.len());
         let mut i = 0;
         while i < src.len() {
             let at = offset + i;
@@ -111,7 +130,7 @@ impl Mapping {
 /// fill an aligned 16 go through the dword path above.
 impl Mapping {
     pub fn write_bulk(&self, offset: usize, src: &[u8]) {
-        assert!(offset + src.len() <= self.len);
+        self.assert_inside(offset, src.len());
         let head = (16 - offset % 16) % 16;
         let head = head.min(src.len());
         self.write(offset, &src[..head]);
@@ -148,7 +167,7 @@ impl Mapping {
     }
 
     pub fn read_bulk(&self, offset: usize, dst: &mut [u8]) {
-        assert!(offset + dst.len() <= self.len);
+        self.assert_inside(offset, dst.len());
         let head = (16 - offset % 16) % 16;
         let head = head.min(dst.len());
         self.read(offset, &mut dst[..head]);
@@ -251,5 +270,84 @@ impl Drop for Mapping {
         // SAFETY: this pointer and length came from a successful `mmap` above and
         // are unmapped exactly once.
         unsafe { libc::munmap(self.ptr.cast(), self.len) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+
+    const LEN: usize = 4096;
+
+    /// A page of ordinary shared memory in place of a BAR.
+    fn page() -> (OwnedFd, Mapping) {
+        // SAFETY: the name is a C string; the result is checked, and owned here alone.
+        let fd = unsafe {
+            let fd = libc::memfd_create(c"tt-kmd-mapping".as_ptr(), libc::MFD_CLOEXEC);
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            OwnedFd::from_raw_fd(fd)
+        };
+        std::fs::File::from(fd.try_clone().unwrap())
+            .set_len(LEN as u64)
+            .unwrap();
+        let map = Mapping::new(fd.as_fd(), 0, LEN).unwrap();
+        (fd, map)
+    }
+
+    /// The panic message of `f`, which must panic.
+    fn refusal(f: impl FnOnce()) -> String {
+        let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_err();
+        e.downcast_ref::<String>().cloned().unwrap_or_default()
+    }
+
+    /// Every path refuses a range past the end by name, one whose end wraps around included: the
+    /// wrapped sum is small, and would pass an unchecked bound.
+    #[test]
+    fn a_range_past_the_mapping_is_refused_even_where_its_end_wraps() {
+        let (_fd, map) = page();
+        for offset in [LEN - 4, LEN, usize::MAX - 3, usize::MAX] {
+            let mut out = [0u8; 8];
+            for said in [
+                refusal(|| map.read(offset, &mut out)),
+                refusal(|| map.read_bulk(offset, &mut out)),
+                refusal(|| map.write(offset, &[0; 8])),
+                refusal(|| map.write_bulk(offset, &[0; 8])),
+            ] {
+                assert!(said.contains("outside a mapping"), "{offset:#x}: {said:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn ranges_up_to_the_end_round_trip_on_both_paths() {
+        let (_fd, map) = page();
+        let data: Vec<u8> = (0..77u8).collect();
+        // Ragged head and tail, and flush with the end.
+        for offset in [3, LEN - data.len()] {
+            for bulk in [false, true] {
+                let mut back = vec![0u8; data.len()];
+                map.write(offset, &back);
+                if bulk {
+                    map.write_bulk(offset, &data);
+                    map.read_bulk(offset, &mut back);
+                } else {
+                    map.write(offset, &data);
+                    map.read(offset, &mut back);
+                }
+                assert_eq!(back, data, "offset {offset}, bulk {bulk}");
+            }
+        }
+        // Nothing at the very end is inside.
+        map.read(LEN, &mut []);
+        map.write_bulk(LEN, &[]);
+    }
+
+    #[test]
+    fn a_mapping_key_no_file_offset_holds_is_refused_by_name() {
+        let (fd, _map) = page();
+        let e = Mapping::new(fd.as_fd(), 1 << 63, LEN).err().unwrap();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(e.to_string().contains("mapping key"), "{e}");
     }
 }

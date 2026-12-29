@@ -52,8 +52,22 @@ _start:
 3:
     j       3b
     .size _start, . - _start
+
+    // RISCV B's reset vector, at L1 0 (`link_b.x`; no other image keeps it): on to `_start`,
+    // past the word the ARC firmware counts in while the chip runs (`tt_isa::l1::ARC_COUNTER`).
+    // `nop`s, never run, fill the region.
+    .section .text.reset, "ax"
+    .global _reset
+    .type _reset, @function
+_reset:
+    j       _start
+    .rept {reset_nops}
+    nop
+    .endr
+    .size _reset, . - _reset
 "#,
     main = sym crate::main_trampoline,
+    reset_nops = const tt_isa::l1::ARC_COUNTER.end / 4 - 1,
 );
 
 extern "Rust" {
@@ -240,1029 +254,98 @@ fn panic(info: &PanicInfo) -> ! {
     fail(code)
 }
 
-/// Pushing Tensix instructions from a baby RISC-V core.
+/// `memcpy`, in place of `compiler_builtins`' 484 bytes. The copies the compiler asks for are of whole
+/// words between word-aligned structures (36 to 48 bytes, in the movers' records): a loop of the
+/// built-in's five instructions a word, without the ~20 it runs first to find that out. Anything else
+/// is copied a byte at a time.
+///
+/// # Safety
+///
+/// As C's `memcpy`: `n` readable bytes at `from`, `n` writable ones at `to`, not overlapping.
+#[cfg(target_arch = "riscv32")]
+#[no_mangle]
+#[unsafe(naked)]
+pub unsafe extern "C" fn memcpy(
+    to: *mut core::ffi::c_void,
+    from: *const core::ffi::c_void,
+    n: usize,
+) -> *mut core::ffi::c_void {
+    core::arch::naked_asm!(
+        "or a3, a0, a1",
+        "or a3, a3, a2",
+        "andi a3, a3, 3",
+        "mv a4, a0",
+        "add a2, a1, a2",
+        "bgeu a1, a2, 3f",
+        "bnez a3, 2f",
+        "1:",
+        "lw a5, 0(a1)",
+        "addi a1, a1, 4",
+        "addi a4, a4, 4",
+        "sw a5, -4(a4)",
+        "bltu a1, a2, 1b",
+        "ret",
+        "2:",
+        "lbu a5, 0(a1)",
+        "addi a1, a1, 1",
+        "addi a4, a4, 1",
+        "sb a5, -1(a4)",
+        "bltu a1, a2, 2b",
+        "3:",
+        "ret",
+    )
+}
+
+/// `memset`, as [`memcpy`] is: whole words where `to` and `n` are, else a byte at
+/// a time.
+///
+/// # Safety
+///
+/// As C's `memset`: `n` writable bytes at `to`.
+#[cfg(target_arch = "riscv32")]
+#[no_mangle]
+#[unsafe(naked)]
+pub unsafe extern "C" fn memset(
+    to: *mut core::ffi::c_void,
+    value: core::ffi::c_int,
+    n: usize,
+) -> *mut core::ffi::c_void {
+    core::arch::naked_asm!(
+        "or a3, a0, a2",
+        "andi a3, a3, 3",
+        "mv a4, a0",
+        "add a2, a0, a2",
+        "bgeu a4, a2, 3f",
+        "bnez a3, 2f",
+        "andi a1, a1, 255",
+        "slli a5, a1, 8",
+        "or a1, a1, a5",
+        "slli a5, a1, 16",
+        "or a1, a1, a5",
+        "1:",
+        "sw a1, 0(a4)",
+        "addi a4, a4, 4",
+        "bltu a4, a2, 1b",
+        "ret",
+        "2:",
+        "sb a1, 0(a4)",
+        "addi a4, a4, 1",
+        "bltu a4, a2, 2b",
+        "3:",
+        "ret",
+    )
+}
+
+mod cell;
+pub mod cfg;
 pub mod corpus;
 pub mod dataflow;
 /// Calling fused `.ttinsn` code the host placed in the program cache.
 pub mod fused;
+pub mod noc;
+pub mod tensix;
 /// Run-time `.ttinsn` translation: the experiment's, behind its feature.
 #[cfg(feature = "ttinsn-experiment")]
 pub mod ttinsn;
 
-pub mod tensix {
-    use tt_isa::sfpu::Instruction;
-    use tt_isa::tensix::{self, PushesTo, TensixThread};
-
-    /// Push one Tensix instruction into this core's Tensix thread.
-    ///
-    /// A push is a plain `sw` of the instruction word to `INSTRN_BUF_BASE`
-    /// (`PushTensixInstruction.md:5`). If the FIFO is full the core stalls
-    /// automatically, so there is nothing to check.
-    ///
-    /// # Why `sw` rather than `.ttinsn`
-    ///
-    /// `.ttinsn IMM32` is the same push expressed as an instruction in the stream —
-    /// the word is `IMM32` rotated left by two — which lets the T0/T1/T2
-    /// instruction caches fuse up to four adjacent pushes into a single cycle.
-    /// That is a throughput optimisation, and it costs something here: the fused
-    /// words live in the compressed-instruction encoding space, so they disassemble
-    /// as garbage, and the instruction-set gate in `crates/tt-tests/build.rs` would
-    /// have to stop rejecting undecodable instructions to let them through. The
-    /// encoding is implemented and tested in `tt_isa::sfpu`; using it belongs with
-    /// the rest of the performance work, when there is a measurement to justify it.
-    ///
-    /// # Which core, and which thread
-    ///
-    /// `C` is the core this image runs on and `Th` is the Tensix thread to reach.
-    /// Both are type parameters rather than arguments because the buffer address
-    /// depends on the *pair*, and two of the nine combinations hang the RISC-V
-    /// unrecoverably (`PushTensixInstruction.md:5-9`). `tt_isa::tensix::PushesTo`
-    /// is implemented for exactly the six that do not, so a hanging push is a
-    /// compile error rather than a lockup. `C` cannot be inferred -- core identity
-    /// is not discoverable at run time -- so every call site names it, which is the
-    /// point.
-    ///
-    /// # Safety
-    ///
-    /// The caller is responsible for the Tensix-side state the instruction assumes
-    /// — in particular that the backend is out of soft reset, since instructions
-    /// issued while it is held "might or might not be silently discarded" — and for
-    /// `C` actually being the core executing this code. Nothing can check the
-    /// latter: `mhartid` reads zero everywhere.
-    #[inline]
-    pub unsafe fn push<C, Th>(instruction: Instruction)
-    where
-        Th: TensixThread,
-        C: PushesTo<Th>,
-    {
-        unsafe {
-            core::ptr::write_volatile(
-                <C as PushesTo<Th>>::INSTRN_BUF as *mut u32,
-                instruction.word(),
-            )
-        }
-    }
-
-    /// Push a raw instruction word.
-    ///
-    /// The corpus firmware needs this: its program arrives as words in L1, encoded
-    /// by the host, so there is no [`Instruction`] to push. Everything the word
-    /// means was decided on the host side, where the generated table is.
-    ///
-    /// # Safety
-    ///
-    /// As [`push`], and additionally the word must be a valid encoding — nothing
-    /// here checks it.
-    #[inline]
-    pub unsafe fn push_word<C, Th>(word: u32)
-    where
-        Th: TensixThread,
-        C: PushesTo<Th>,
-    {
-        unsafe { core::ptr::write_volatile(<C as PushesTo<Th>>::INSTRN_BUF as *mut u32, word) }
-    }
-
-    /// Block until the Tensix coprocessor has retired every instruction this
-    /// thread pushed.
-    ///
-    /// Required before reading `Dst`, and not optional: a push counts as processed
-    /// once it reaches a FIFO rather than once it executes
-    /// (`PushTensixInstruction.md:27`), and Auto TTSync does not cover `Dst`
-    /// (`AutoTTSync.md:56-65`). Without this, a read of `Dst` races the store that
-    /// was supposed to fill it.
-    ///
-    /// # Why this is one assembly block
-    ///
-    /// Two separate constraints, both from `ManualTTSync.md`, and neither
-    /// expressible in Rust:
-    ///
-    /// * The store before the load is what orders the earlier instruction pushes
-    ///   against the load. Its value is discarded; ordering is its only effect.
-    /// * The load blocks *inside the memory subsystem*, which does not by itself
-    ///   stop the core. The `andi` consuming the result is what actually waits.
-    ///   It is also what satisfies the load-adjacency hazard: after starting this
-    ///   load, the core must not start another load anywhere in
-    ///   `PC_BUF_BASE ..= +0xFFFF` — all eight Tensix semaphores included — until
-    ///   it finishes, on pain of wrong values or a hung core. The alternative to a
-    ///   consuming ALU instruction is seven intervening instructions.
-    ///
-    /// Splitting these across statements would let the compiler schedule something
-    /// between them, so the sequence is emitted as one block.
-    #[inline]
-    pub fn wait_for_coprocessor() {
-        // SAFETY: the address is fixed; the block has no side effects beyond the
-        // documented synchronisation, and clobbers only the scratch registers it
-        // declares.
-        unsafe {
-            core::arch::asm!(
-                "sw   zero, 0({addr})",
-                "lw   {tmp}, 0({addr})",
-                "andi {tmp}, {tmp}, 0",
-                addr = in(reg) tensix::COPROCESSOR_DONE_CHECK as u32,
-                tmp = out(reg) _,
-                options(nostack),
-            )
-        }
-    }
-
-    /// Block until this thread's MOP Expander has no `MOP` queued or in
-    /// expansion, so its configuration may change (`ManualTTSync.md:40-55`).
-    /// The same store, load and consuming `andi` as [`wait_for_coprocessor`],
-    /// for the same two reasons.
-    #[inline]
-    pub fn wait_for_mop_expander() {
-        // SAFETY: as `wait_for_coprocessor`, on the expander's check word.
-        unsafe {
-            core::arch::asm!(
-                "sw   zero, 0({addr})",
-                "lw   {tmp}, 0({addr})",
-                "andi {tmp}, {tmp}, 0",
-                addr = in(reg) tensix::MOP_EXPANDER_DONE_CHECK as u32,
-                tmp = out(reg) _,
-                options(nostack),
-            )
-        }
-    }
-
-    /// Load this thread's `MopCfg` (`tt_isa::frontend::mop`): wait for the
-    /// expander to be idle, write the nine words, and fence so they land before
-    /// any later push reaches it.
-    pub fn load_mop_config(words: &[u32; 9]) {
-        wait_for_mop_expander();
-        for (k, &w) in words.iter().enumerate() {
-            // SAFETY: the write-only `MopCfg` window of this core's thread;
-            // the expander is idle (above).
-            unsafe {
-                core::ptr::write_volatile((tensix::MOP_CFG_BASE + 4 * k as u64) as *mut u32, w)
-            };
-        }
-        crate::publish();
-    }
-
-    /// Read a 32-bit `Dst` element through the RISCV mapping.
-    ///
-    /// Valid only when `RISC_DEST_ACCESS_CTRL_SEC[thread].fmt` selects one of the
-    /// 32-bit shapes (0 or 1), which is the reset default. For the 16-bit shapes a
-    /// word access misbehaves and `lhu` is required.
-    ///
-    /// # Safety
-    ///
-    /// `address` must come from [`tt_isa::sfpu::dst32_address`], and the
-    /// coprocessor must have retired the instruction that wrote it — see
-    /// [`wait_for_coprocessor`].
-    #[inline]
-    pub unsafe fn read_dst32(address: u64) -> u32 {
-        unsafe { core::ptr::read_volatile(address as *const u32) }
-    }
-}
-
-/// Reading and writing Tensix backend configuration from a baby RISC-V core.
-pub mod cfg {
-    use tt_isa::cfg::{ConfigBank, ConfigField, ThreadConfigField};
-
-    /// Read the word containing `field`.
-    ///
-    /// # Safety
-    ///
-    /// The Tensix backend must be out of soft reset.
-    #[inline]
-    pub unsafe fn read_config_word(field: ConfigField, bank: ConfigBank) -> u32 {
-        unsafe { core::ptr::read_volatile(field.riscv_address(bank) as *const u32) }
-    }
-
-    /// Set `field` to `value`, leaving the rest of its word alone.
-    ///
-    /// # Why this is a read-modify-write, and what that costs
-    ///
-    /// RISC-V can write `Config` **only with `sw`** — a whole 32-bit store — so a
-    /// bitfield narrower than a word has to be merged in by hand. There is no
-    /// atomic form, and the Configuration Unit enforces ordering across all three
-    /// Tensix threads regardless of which issued a request, so heavy use from one
-    /// thread starves the others. Neither matters for one-time setup before a
-    /// kernel runs; both would matter in a loop.
-    ///
-    /// `WRCFG` and `RMWCIB` are the Tensix-side alternatives, and `RMWCIB` does
-    /// the merge in hardware. They belong in a kernel's instruction stream rather
-    /// than in a core's prologue, which is why this exists.
-    ///
-    /// # Safety
-    ///
-    /// The Tensix backend must be out of soft reset, and no Tensix instruction
-    /// that reads this field may be in flight.
-    #[inline]
-    pub unsafe fn write_config_field(field: ConfigField, bank: ConfigBank, value: u32) {
-        let address = field.riscv_address(bank) as *mut u32;
-        // SAFETY: the caller guarantees the backend is out of reset; the address
-        // comes from the generated field table.
-        unsafe {
-            let word = core::ptr::read_volatile(address);
-            core::ptr::write_volatile(address, field.insert(word, value));
-        }
-    }
-
-    /// Read a `ThreadConfig` field for `thread`.
-    ///
-    /// There is no writing counterpart: RISC-V cannot write `ThreadConfig` at all.
-    /// `SETC16` is the only way, and it is a Tensix instruction.
-    ///
-    /// # Safety
-    ///
-    /// `thread` must be 0, 1 or 2, and the backend must be out of soft reset.
-    #[inline]
-    pub unsafe fn read_thread_config(field: ThreadConfigField, thread: u32) -> u16 {
-        // The entry is 32 bits wide with the value in the low half; read the word
-        // and narrow, rather than issuing a 16-bit load against an MMIO region.
-        let word =
-            unsafe { core::ptr::read_volatile(field.riscv_read_address(thread) as *const u32) };
-        field.extract(word as u16)
-    }
-
-    /// Which `Config` bank the given Tensix thread is currently using.
-    ///
-    /// Selected by `ThreadConfig[thread].CFG_STATE_ID_StateID`. Reading it rather
-    /// than assuming bank 0 costs one load and means configuration written here
-    /// lands where the coprocessor will actually look for it.
-    ///
-    /// **Not usable against ttsim.** It maps the whole configuration aperture to a
-    /// flat `Config` array with the bank hardcoded to zero, and models no
-    /// `ThreadConfig` region, so this read is fatal there. Code that must run on
-    /// the simulator has to assume bank 0 and say why.
-    ///
-    /// # Safety
-    ///
-    /// As [`read_thread_config`].
-    #[inline]
-    pub unsafe fn active_bank(thread: u32) -> ConfigBank {
-        use tt_isa::cfg::generated::thread::CFG_STATE_ID_StateID;
-        // SAFETY: delegated to the caller.
-        if unsafe { read_thread_config(CFG_STATE_ID_StateID, thread) } == 0 {
-            ConfigBank::Bank0
-        } else {
-            ConfigBank::Bank1
-        }
-    }
-}
-
-/// Issuing NoC requests from this core, through request initiator 0 of either
-/// NIU: NoC #0's or NoC #1's, named per request.
-pub mod noc {
-    use core::ptr::{read_volatile, write_volatile};
-    use tt_isa::noc::niu::{self, initiator, Batch, Command, InFlight, Niu, RequestError, TxnId};
-
-    const _: () = assert!(niu::NOC1_BASE <= u32::MAX as u64 && niu::NOC0_BASE < niu::NOC1_BASE);
-
-    fn reg(niu: Niu, off: u64) -> *mut u32 {
-        (niu.base() + off) as *mut u32
-    }
-
-    /// Each NIU's and transaction ID's requests in flight, kept under its cap
-    /// so the 8-bit counter `wait` reads cannot wrap
-    /// (`tt_isa::noc::niu::InFlight`), and what the cap has cost. Each NIU
-    /// counts its own requests. In local data RAM (`sections.x`, `.local`):
-    /// touched on every issue and every wait, and a load there is 2 cycles
-    /// (`BabyRISCV/README.md:147`). Written by `reset` before `firmware_main`,
-    /// since ttsim does not zero the RAM on reset release (divergence row 25).
-    #[link_section = ".local"]
-    static mut IN_FLIGHT: [[InFlight; 16]; 2] = [[InFlight::new(); 16]; 2];
-    #[link_section = ".local"]
-    static mut STALLS: Stalls = Stalls {
-        count: 0,
-        cycles: 0,
-        clock: None,
-    };
-    /// Whether anything has been issued through NoC #1, so `wait` reads its
-    /// counters too.
-    #[link_section = ".local"]
-    static mut NOC1_USED: bool = false;
-    /// Bytes of the GDDR requests issued through NoC #0 since `reset` (wrapping), in a `profile`
-    /// image; never counted otherwise. On RISCV B, which writes no GDDR, its reads: what its
-    /// `READ_BYTES` marks count (`tt_isa::mailbox::trace::READ_BYTES`). Counted here rather than
-    /// read from the NIU's read-data counter, which also counts reads of other tiles' L1.
-    #[link_section = ".local"]
-    static mut READ_BYTES: u32 = 0;
-
-    /// Requests that waited for room under their ID's cap, and the cycles
-    /// they waited by the image's clock (`set_clock`; 0 without one).
-    #[derive(Copy, Clone, Debug)]
-    pub struct Stalls {
-        pub count: u32,
-        pub cycles: u32,
-        clock: Option<fn() -> u32>,
-    }
-
-    fn in_flight(niu: Niu, txn: TxnId) -> &'static mut InFlight {
-        // SAFETY: one core runs this firmware, with no interrupts, and every
-        // reference made here is dropped before the next is made; the indices
-        // are `< 2` by `Niu` and `< 16` by `TxnId`'s construction.
-        unsafe { &mut *core::ptr::addr_of_mut!(IN_FLIGHT[niu.index()][txn.index()]) }
-    }
-
-    fn stalls_mut() -> &'static mut Stalls {
-        // SAFETY: as `in_flight`.
-        unsafe { &mut *core::ptr::addr_of_mut!(STALLS) }
-    }
-
-    fn noc1_used() -> &'static mut bool {
-        // SAFETY: as `in_flight`.
-        unsafe { &mut *core::ptr::addr_of_mut!(NOC1_USED) }
-    }
-
-    /// Count `len` bytes issued through NoC #0's GDDR paths ([`read_bytes`]), in a `profile` image.
-    #[inline(always)]
-    fn count_read(len: u32) {
-        if cfg!(feature = "profile") {
-            // SAFETY: as `in_flight`.
-            unsafe { READ_BYTES = READ_BYTES.wrapping_add(len) };
-        }
-    }
-
-    /// The GDDR bytes issued through NoC #0 since `reset`, wrapping: 0 without the `profile`
-    /// feature.
-    pub fn read_bytes() -> u32 {
-        // SAFETY: as `in_flight`.
-        unsafe { READ_BYTES }
-    }
-
-    /// Every ID at no requests in flight and the default cap; nothing issued
-    /// on NoC #1; no stalls, no clock. Called once, before `firmware_main`.
-    pub(crate) fn reset() {
-        // SAFETY: as `in_flight`; nothing else runs yet.
-        unsafe { core::ptr::addr_of_mut!(IN_FLIGHT).write([[InFlight::new(); 16]; 2]) };
-        *stalls_mut() = Stalls {
-            count: 0,
-            cycles: 0,
-            clock: None,
-        };
-        *noc1_used() = false;
-        // SAFETY: as `in_flight`; nothing else runs yet.
-        unsafe { READ_BYTES = 0 };
-        #[cfg(feature = "profile")]
-        // SAFETY: as above.
-        unsafe {
-            ROOM = [0; 16]
-        };
-    }
-
-    /// This tile's own coordinate as `niu` names it (`NOC_ID_LOGICAL`,
-    /// `x | y << 6`): the return address of a read through it, as tt-metal
-    /// reads it per NoC.
-    pub fn me(niu: Niu) -> (u8, u8) {
-        // SAFETY: a read-only NIU register.
-        let v = unsafe { read_volatile(reg(niu, niu::NOC_ID_LOGICAL)) };
-        ((v & 0x3F) as u8, ((v >> 6) & 0x3F) as u8)
-    }
-
-    /// Time waits for room with `clock` from now on: a core with a usable
-    /// counter (RISCV B: the tile's `WALL_CLOCK_L`). Without one, waits are
-    /// counted but not timed.
-    pub fn set_clock(clock: fn() -> u32) {
-        stalls_mut().clock = Some(clock);
-    }
-
-    /// What the in-flight caps have cost since `reset`, over every ID.
-    pub fn stalls() -> Stalls {
-        *stalls_mut()
-    }
-
-    /// The part of [`Stalls::cycles`] under each ID, in a `profile` image ([`room`]).
-    #[cfg(feature = "profile")]
-    #[link_section = ".local"]
-    static mut ROOM: [u32; 16] = [0; 16];
-
-    /// Add `cycles` of waiting for room under `txn`'s cap ([`room`]).
-    #[cfg(feature = "profile")]
-    fn count_room(txn: TxnId, cycles: u32) {
-        // SAFETY: as `in_flight`.
-        unsafe { ROOM[txn.index()] = ROOM[txn.index()].wrapping_add(cycles) };
-    }
-
-    /// The cycles `txn`'s requests have waited for room since `reset`, wrapping.
-    #[cfg(feature = "profile")]
-    pub fn room(txn: TxnId) -> u32 {
-        // SAFETY: as `in_flight`.
-        unsafe { ROOM[txn.index()] }
-    }
-
-    /// `txn`'s requests in flight on `niu` (the low 8 bits of its counter).
-    pub fn outstanding(niu: Niu, txn: TxnId) -> u8 {
-        // SAFETY: a read-only NIU counter.
-        unsafe { read_volatile(reg(niu, niu::reqs_outstanding(txn))) as u8 }
-    }
-
-    /// Use in-flight cap `cap` for `txn` on both NIUs from now on, with requests possibly in
-    /// flight ([`InFlight::set_cap_in_flight`]).
-    pub fn set_cap_in_flight(txn: TxnId, cap: u32) {
-        in_flight(Niu::Noc0, txn).set_cap_in_flight(cap);
-        in_flight(Niu::Noc1, txn).set_cap_in_flight(cap);
-    }
-
-    /// `txn`'s in-flight cap on NoC #0.
-    pub fn cap(txn: TxnId) -> u32 {
-        in_flight(Niu::Noc0, txn).cap() as u32
-    }
-
-    /// Whether `txn` has room under its cap on NoC #0 for one more request now: what a caller
-    /// that would rather do something else than wait asks before [`issue_dram_on`].
-    #[inline(always)]
-    pub fn has_room(txn: TxnId) -> bool {
-        in_flight(Niu::Noc0, txn).try_room(|| outstanding(Niu::Noc0, txn))
-    }
-
-    /// Use in-flight cap `cap` for `txn` on both NIUs from now on: 0 for
-    /// `niu::MAX_IN_FLIGHT`, otherwise clamped to `1..=MAX_IN_FLIGHT`.
-    pub fn set_cap(txn: TxnId, cap: u32) {
-        in_flight(Niu::Noc0, txn).set_cap(cap);
-        in_flight(Niu::Noc1, txn).set_cap(cap);
-    }
-
-    /// `issue` at `txn`'s cap on `niu`: poll its counter until there is
-    /// room, and count the wait if there was one. Out of line, so the issue
-    /// path RISCV B's instruction cache (~4 KiB, `probe_icache`) holds is only the compare that decides
-    /// to come here.
-    #[cold]
-    #[inline(never)]
-    fn make_room(niu: Niu, txn: TxnId) {
-        let st = stalls_mut();
-        let t0 = st.clock.map_or(0, |c| c());
-        #[cfg(feature = "profile")]
-        let cycles = st.cycles;
-        if in_flight(niu, txn).before_issue(|| outstanding(niu, txn)) != 0 {
-            st.count = st.count.wrapping_add(1);
-            if let Some(c) = st.clock {
-                st.cycles = st.cycles.wrapping_add(c().wrapping_sub(t0));
-                #[cfg(feature = "profile")]
-                count_room(txn, st.cycles.wrapping_sub(cycles));
-            }
-        }
-    }
-
-    /// Issue `cmd` from this tile, at coordinate `me`, under `txn`, through
-    /// `niu`. A GDDR request on a port `niu` does not own is refused
-    /// (`Command::registers`: both NoCs on one endpoint is the SYS-1419 hang).
-    ///
-    /// First makes room under `txn`'s in-flight cap on `niu`: below it,
-    /// nothing is read; at it, the counter is polled until a request completes
-    /// (counted in `stalls`). Then waits for the initiator to be free
-    /// (`MemoryMap.md`, `NOC_CMD_CTRL`: software must not touch it while the
-    /// low bit reads 1), and reads `CMD_CTRL` back afterwards so a later
-    /// counter read cannot overtake the issue (`Counters.md:42-43`).
-    #[inline(always)]
-    pub fn issue(niu: Niu, cmd: &Command, me: (u8, u8), txn: TxnId) -> Result<(), RequestError> {
-        let regs = cmd.registers(me, txn, niu)?;
-        match niu {
-            Niu::Noc0 => issue_on::<false>(&regs, txn),
-            Niu::Noc1 => issue_on::<true>(&regs, txn),
-        }
-        Ok(())
-    }
-
-    /// [`issue_on`] for one request of a `tt_isa::noc::niu::DramMove`, its
-    /// values as arguments -- registers, on RISC-V -- written straight to the
-    /// initiator: no register array built and read back per request. The two
-    /// address-middle words and `AT_DATA` are written zero, as
-    /// `Command::registers` lays them out.
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn issue_dram_on<const NOC1: bool>(
-        targ: u32,
-        targ_hi: u32,
-        ret: u32,
-        ret_hi: u32,
-        tag: u32,
-        ctrl: u32,
-        len: u32,
-        txn: TxnId,
-    ) {
-        let niu = if NOC1 { Niu::Noc1 } else { Niu::Noc0 };
-        if NOC1 {
-            *noc1_used() = true;
-        } else {
-            count_read(len);
-        }
-        if in_flight(niu, txn).at_cap() {
-            make_room(niu, txn);
-        }
-        write_request(niu, targ, targ_hi, ret, ret_hi, tag, ctrl, len, txn);
-    }
-
-    /// One request's registers, its command and its count in flight: the one body of
-    /// [`issue_dram_on`] and [`issue_dram_read`], so that the two cannot send different requests.
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    fn write_request(
-        niu: Niu,
-        targ: u32,
-        targ_hi: u32,
-        ret: u32,
-        ret_hi: u32,
-        tag: u32,
-        ctrl: u32,
-        len: u32,
-        txn: TxnId,
-    ) {
-        use initiator::*;
-        // SAFETY: as `issue_on`.
-        unsafe {
-            until_free(reg(niu, CMD_CTRL), txn);
-            write_volatile(reg(niu, TARG_ADDR_LO), targ);
-            write_volatile(reg(niu, TARG_ADDR_MID), 0);
-            write_volatile(reg(niu, TARG_ADDR_HI), targ_hi);
-            write_volatile(reg(niu, RET_ADDR_LO), ret);
-            write_volatile(reg(niu, RET_ADDR_MID), 0);
-            write_volatile(reg(niu, RET_ADDR_HI), ret_hi);
-            write_volatile(reg(niu, PACKET_TAG), tag);
-            write_volatile(reg(niu, CTRL), ctrl);
-            write_volatile(reg(niu, AT_LEN_BE), len);
-            write_volatile(reg(niu, AT_DATA), 0);
-            write_volatile(reg(niu, CMD_CTRL), 1);
-            let _ = read_volatile(reg(niu, CMD_CTRL));
-        }
-        in_flight(niu, txn).after_issue();
-    }
-
-    /// RISCV B's [`issue_dram_on`] for a GDDR read on NoC #0: the same request, with room under
-    /// `txn`'s cap made here, in the caller, so that [`write_read`] calls nothing and saves no
-    /// registers. NC and the probe images keep [`issue_dram_on`].
-    #[inline(always)]
-    pub fn issue_dram_read(r: tt_isa::noc::niu::DramRequest, txn: TxnId) {
-        room_for_read(txn);
-        write_read(
-            r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, txn,
-        );
-    }
-
-    /// RISCV B's read of another tile's L1 on NoC #0 (`DramRequest::l1_read`, the mover's
-    /// `READ_L1`), issued as [`issue_dram_read`] issues a GDDR read: room made under `txn`'s cap,
-    /// then the initiator written from arguments, no register array. Not counted as GDDR bytes.
-    #[inline(always)]
-    pub fn issue_l1_read(r: tt_isa::noc::niu::DramRequest, txn: TxnId) {
-        room_for_read(txn);
-        write_l1_read(
-            r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, txn,
-        );
-    }
-
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn write_l1_read(
-        targ: u32,
-        targ_hi: u32,
-        ret: u32,
-        ret_hi: u32,
-        tag: u32,
-        ctrl: u32,
-        len: u32,
-        txn: TxnId,
-    ) {
-        write_request(Niu::Noc0, targ, targ_hi, ret, ret_hi, tag, ctrl, len, txn);
-    }
-
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn write_read(
-        targ: u32,
-        targ_hi: u32,
-        ret: u32,
-        ret_hi: u32,
-        tag: u32,
-        ctrl: u32,
-        len: u32,
-        txn: TxnId,
-    ) {
-        count_read(len);
-        write_request(Niu::Noc0, targ, targ_hi, ret, ret_hi, tag, ctrl, len, txn);
-    }
-
-    /// What request initiator 1 of NoC #0 holds for the fast read path
-    /// ([`set_read_path`], [`issue_read`]): whether the path is on, and the
-    /// two registers that change from request to request but usually not --
-    /// the target coordinate and the length -- as one key, `targ_hi | len << 12`,
-    /// as last written, or [`UNKNOWN`]. In local data RAM, as the rest of this
-    /// module's state is; `set_read_path` writes it before any request reads
-    /// it (the mover calls it at the start of every list), since ttsim does not
-    /// zero the RAM (divergence row 25).
-    #[derive(Copy, Clone)]
-    struct ReadPath {
-        fast: bool,
-        key: u32,
-    }
-
-    /// An impossible key (`targ_hi` is 12 bits, `len` at most 16 KiB): "not
-    /// known", so the next request writes every register of the initiator.
-    const UNKNOWN: u32 = u32::MAX;
-
-    #[link_section = ".local"]
-    static mut READ_PATH: ReadPath = ReadPath {
-        fast: false,
-        key: UNKNOWN,
-    };
-
-    fn read_path() -> &'static mut ReadPath {
-        // SAFETY: as `in_flight`.
-        unsafe { &mut *core::ptr::addr_of_mut!(READ_PATH) }
-    }
-
-    /// Whether GDDR reads go through [`issue_read`].
-    #[inline(always)]
-    pub fn read_fast() -> bool {
-        read_path().fast
-    }
-
-    /// Choose the read path for the lists from now on: `false` for the path that
-    /// writes every register of initiator 0 per request ([`issue_dram_on`]),
-    /// `true` for the fast one ([`issue_read`]). Either way the next request on
-    /// the fast path finds the initiator's contents unknown and writes all of
-    /// it, so nothing an earlier list, process or program left there is relied
-    /// on: silicon keeps NIU state between programs.
-    #[inline(always)]
-    pub fn set_read_path(on: bool) {
-        *read_path() = ReadPath {
-            fast: on,
-            key: UNKNOWN,
-        };
-    }
-
-    /// Wait for room under `txn`'s in-flight cap on NoC #0, as
-    /// [`issue_dram_on`] does before it writes anything: the check the caller
-    /// of [`issue_read`] makes before each request.
-    #[inline(always)]
-    pub fn room_for_read(txn: TxnId) {
-        if in_flight(Niu::Noc0, txn).at_cap() {
-            make_room(Niu::Noc0, txn);
-        }
-    }
-
-    /// Request initiator 1's offset from initiator 0.
-    const INITIATOR_1: u64 = initiator::STRIDE;
-
-    /// One request of a GDDR read through the fast path -- the arguments of
-    /// [`issue_dram_on`] -- tt-metal's `noc_async_read_set_state` and
-    /// `_with_state` on one initiator. Initiator 1 (`NIU_BASE + 0x800`) is this
-    /// path's alone, so nothing else changes what it holds, and the page keeps
-    /// every one of its words as software wrote it (`MemoryMap.md`,
-    /// `NOC_CMD_CTRL`: Blackhole does not even write translated coordinates
-    /// back) except `NOC_CTRL`'s reserved bits, which hardware may change.
-    /// So: the first request after [`set_read_path`] writes every register (the
-    /// set-state); a later one writes the target and return addresses, the
-    /// target coordinate and length only when either differs from the last
-    /// request's, `NOC_CTRL`, and the command. The return coordinate and tag
-    /// are the same in every read of a move and of a list (`DramMove`), which
-    /// `tt_isa::noc::niu` gates. The accounting is [`issue_dram_on`]'s, except
-    /// that the caller makes room under `txn`'s cap first ([`room_for_read`]),
-    /// so that this stays a leaf with no frame to save the request in: the
-    /// issue is counted after, and `CMD_CTRL` read back.
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn issue_read(
-        targ: u32,
-        targ_hi: u32,
-        ret: u32,
-        ret_hi: u32,
-        tag: u32,
-        ctrl: u32,
-        len: u32,
-        txn: TxnId,
-    ) {
-        use initiator::*;
-        let niu = Niu::Noc0;
-        count_read(len);
-        let p = read_path();
-        let key = targ_hi | len << 12;
-        // SAFETY: initiator 1's registers, MMIO in every Tensix and Ethernet tile,
-        // written once it reads free.
-        unsafe {
-            until_free(reg(niu, INITIATOR_1 + CMD_CTRL), txn);
-            if p.key != key {
-                if p.key == UNKNOWN {
-                    write_volatile(reg(niu, INITIATOR_1 + TARG_ADDR_MID), 0);
-                    write_volatile(reg(niu, INITIATOR_1 + RET_ADDR_MID), 0);
-                    write_volatile(reg(niu, INITIATOR_1 + RET_ADDR_HI), ret_hi);
-                    write_volatile(reg(niu, INITIATOR_1 + PACKET_TAG), tag);
-                    write_volatile(reg(niu, INITIATOR_1 + AT_DATA), 0);
-                }
-                write_volatile(reg(niu, INITIATOR_1 + TARG_ADDR_HI), targ_hi);
-                write_volatile(reg(niu, INITIATOR_1 + AT_LEN_BE), len);
-                p.key = key;
-            }
-            write_volatile(reg(niu, INITIATOR_1 + TARG_ADDR_LO), targ);
-            write_volatile(reg(niu, INITIATOR_1 + RET_ADDR_LO), ret);
-            write_volatile(reg(niu, INITIATOR_1 + CTRL), ctrl);
-            write_volatile(reg(niu, INITIATOR_1 + CMD_CTRL), 1);
-            let _ = read_volatile(reg(niu, INITIATOR_1 + CMD_CTRL));
-        }
-        in_flight(niu, txn).after_issue();
-    }
-
-    /// A run of GDDR reads through the fast path, [`issue_read`] without its per-request costs: the in-flight
-    /// room and the initiator's last key live in registers for the run, and `CMD_CTRL` is read back once, when
-    /// the run ends or must read a counter (`tt_isa::noc::niu::Batch`), not after each request. The next
-    /// request's wait for the initiator to be free reads the same register behind the same store, so it
-    /// already orders one request's writes before the next; only the counter reads need the fence.
-    /// Every exit from a run calls [`ReadBatch::end`], or the requests it issued are not counted and the
-    /// last one is not fenced.
-    pub struct ReadBatch {
-        batch: Batch,
-        key: u32,
-        txn: TxnId,
-    }
-
-    /// [`Batch::refill`]'s counter polling, with the stall accounting of [`make_room`]. Out of line: the
-    /// issue path holds only the test that decides to come here.
-    #[cold]
-    #[inline(never)]
-    fn refill_batch(batch: &mut Batch, txn: TxnId) {
-        let st = stalls_mut();
-        let t0 = st.clock.map_or(0, |c| c());
-        #[cfg(feature = "profile")]
-        let cycles = st.cycles;
-        let full = batch.refill(in_flight(Niu::Noc0, txn), fence_initiator_1, || {
-            outstanding(Niu::Noc0, txn)
-        });
-        if full != 0 {
-            st.count = st.count.wrapping_add(1);
-            if let Some(c) = st.clock {
-                st.cycles = st.cycles.wrapping_add(c().wrapping_sub(t0));
-                #[cfg(feature = "profile")]
-                count_room(txn, st.cycles.wrapping_sub(cycles));
-            }
-        }
-    }
-
-    /// Read `CMD_CTRL` of initiator 1 back: the posted stores before it have reached the NIU.
-    #[inline(always)]
-    fn fence_initiator_1() {
-        // SAFETY: a read of initiator 1's command register, as `issue_read` makes.
-        unsafe {
-            let _ = read_volatile(reg(Niu::Noc0, INITIATOR_1 + initiator::CMD_CTRL));
-        }
-    }
-
-    impl ReadBatch {
-        /// Start a run of reads under `txn`'s cap on NoC #0. The read path must be on ([`read_fast`]).
-        #[inline(always)]
-        pub fn begin(txn: TxnId) -> Self {
-            ReadBatch {
-                batch: Batch::begin(in_flight(Niu::Noc0, txn)),
-                key: read_path().key,
-                txn,
-            }
-        }
-
-        /// One request: [`issue_read`]'s, with `tag` and `ctrl` known to the caller.
-        #[inline(always)]
-        #[allow(clippy::too_many_arguments)]
-        pub fn issue(
-            &mut self,
-            targ: u32,
-            targ_hi: u32,
-            ret: u32,
-            ret_hi: u32,
-            tag: u32,
-            ctrl: u32,
-            len: u32,
-        ) {
-            use initiator::*;
-            let niu = Niu::Noc0;
-            if self.batch.full() {
-                refill_batch(&mut self.batch, self.txn);
-            }
-            count_read(len);
-            let key = targ_hi | len << 12;
-            // SAFETY: initiator 1's registers, as `issue_read`.
-            unsafe {
-                until_free(reg(niu, INITIATOR_1 + CMD_CTRL), self.txn);
-                if self.key != key {
-                    if self.key == UNKNOWN {
-                        write_volatile(reg(niu, INITIATOR_1 + TARG_ADDR_MID), 0);
-                        write_volatile(reg(niu, INITIATOR_1 + RET_ADDR_MID), 0);
-                        write_volatile(reg(niu, INITIATOR_1 + RET_ADDR_HI), ret_hi);
-                        write_volatile(reg(niu, INITIATOR_1 + PACKET_TAG), tag);
-                        write_volatile(reg(niu, INITIATOR_1 + AT_DATA), 0);
-                    }
-                    write_volatile(reg(niu, INITIATOR_1 + TARG_ADDR_HI), targ_hi);
-                    write_volatile(reg(niu, INITIATOR_1 + AT_LEN_BE), len);
-                    self.key = key;
-                }
-                write_volatile(reg(niu, INITIATOR_1 + TARG_ADDR_LO), targ);
-                write_volatile(reg(niu, INITIATOR_1 + RET_ADDR_LO), ret);
-                write_volatile(reg(niu, INITIATOR_1 + CTRL), ctrl);
-                write_volatile(reg(niu, INITIATOR_1 + CMD_CTRL), 1);
-            }
-            self.batch.issued();
-        }
-
-        /// End the run: charge what it issued, keep the initiator's key for the next, and fence the
-        /// last request before anything reads a counter.
-        #[inline(always)]
-        pub fn end(self) {
-            read_path().key = self.key;
-            if self.batch.end(in_flight(Niu::Noc0, self.txn)) {
-                fence_initiator_1();
-            }
-        }
-    }
-
-    /// One request of a `tt_isa::noc::niu::HostMove` through NoC #0, under
-    /// `txn`: [`issue_dram_on`] with the high address words a host address
-    /// needs. Cold: host moves are not the per-tile path.
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn issue_host(r: tt_isa::noc::niu::HostRequest, txn: TxnId) {
-        use initiator::*;
-        let niu = Niu::Noc0;
-        if in_flight(niu, txn).at_cap() {
-            make_room(niu, txn);
-        }
-        // SAFETY: as `issue_on`.
-        unsafe {
-            while read_volatile(reg(niu, CMD_CTRL)) & 1 != 0 {}
-            write_volatile(reg(niu, TARG_ADDR_LO), r.targ);
-            write_volatile(reg(niu, TARG_ADDR_MID), r.targ_mid);
-            write_volatile(reg(niu, TARG_ADDR_HI), r.targ_hi);
-            write_volatile(reg(niu, RET_ADDR_LO), r.ret);
-            write_volatile(reg(niu, RET_ADDR_MID), r.ret_mid);
-            write_volatile(reg(niu, RET_ADDR_HI), r.ret_hi);
-            write_volatile(reg(niu, PACKET_TAG), r.tag);
-            write_volatile(reg(niu, CTRL), r.ctrl);
-            write_volatile(reg(niu, AT_LEN_BE), r.len);
-            write_volatile(reg(niu, AT_DATA), 0);
-            write_volatile(reg(niu, CMD_CTRL), 1);
-            let _ = read_volatile(reg(niu, CMD_CTRL));
-        }
-        in_flight(niu, txn).after_issue();
-    }
-
-    /// Issue one request already encoded -- by `Command::registers`, or by a
-    /// `tt_isa::noc::niu::DramMove`, which checks a whole move once (the
-    /// mover's per-entry path) -- under `txn`, through NoC #1 (`NOC1`) or
-    /// NoC #0, fixed at compile time: the move path's copy for NoC #0 has a
-    /// constant base and in-flight slot and none of NoC #1's bookkeeping.
-    /// `sections.x` places both copies after `.text.hot`.
-    ///
-    /// First makes room under `txn`'s in-flight cap on the NIU: below it,
-    /// nothing is read; at it, the counter is polled until a request completes
-    /// (counted in `stalls`). Then waits for the initiator to be free
-    /// (`MemoryMap.md`, `NOC_CMD_CTRL`: software must not touch it while the
-    /// low bit reads 1), and reads `CMD_CTRL` back afterwards so a later
-    /// counter read cannot overtake the issue (`Counters.md:42-43`).
-    #[inline(never)]
-    pub fn issue_on<const NOC1: bool>(regs: &[(u64, u32); 10], txn: TxnId) {
-        let niu = if NOC1 { Niu::Noc1 } else { Niu::Noc0 };
-        if NOC1 {
-            *noc1_used() = true;
-        }
-        if in_flight(niu, txn).at_cap() {
-            make_room(niu, txn);
-        }
-        // SAFETY: both NIUs' initiator registers are MMIO in every Tensix and
-        // Ethernet tile, and these offsets are inside initiator 0.
-        unsafe {
-            while read_volatile(reg(niu, initiator::CMD_CTRL)) & 1 != 0 {}
-            for &(off, value) in regs {
-                write_volatile(reg(niu, off), value);
-            }
-            write_volatile(reg(niu, initiator::CMD_CTRL), 1);
-            let _ = read_volatile(reg(niu, initiator::CMD_CTRL));
-        }
-        in_flight(niu, txn).after_issue();
-    }
-
-    /// Issue a multicast write already encoded (`tt_isa::noc::multicast::registers_to`) through
-    /// NoC #0, outside the in-flight caps: a response-marked broadcast leaves its ID's
-    /// outstanding counter meaningless (one up, one down per recipient), so its completion is
-    /// counted on [`wr_acks`] instead, and nothing waits on its ID. Waits for the initiator to be
-    /// free first and reads `CMD_CTRL` back after, as [`issue_on`].
-    #[inline(never)]
-    pub fn issue_multicast(regs: &[(u64, u32); 11]) {
-        issue_multicast_on(Niu::Noc0, regs);
-    }
-
-    /// [`issue_multicast`] through `niu`.
-    #[inline(never)]
-    pub fn issue_multicast_on(niu: Niu, regs: &[(u64, u32); 11]) {
-        // SAFETY: as `issue_on`.
-        unsafe {
-            while read_volatile(reg(niu, initiator::CMD_CTRL)) & 1 != 0 {}
-            for &(off, value) in regs {
-                write_volatile(reg(niu, off), value);
-            }
-            write_volatile(reg(niu, initiator::CMD_CTRL), 1);
-            let _ = read_volatile(reg(niu, initiator::CMD_CTRL));
-        }
-    }
-
-    /// NoC #0's `NIU_MST_WR_ACK_RECEIVED`: write acknowledgements this tile's NIU has received.
-    pub fn wr_acks() -> u32 {
-        wr_acks_on(Niu::Noc0)
-    }
-
-    /// `niu`'s `NIU_MST_WR_ACK_RECEIVED`.
-    pub fn wr_acks_on(niu: Niu) -> u32 {
-        // SAFETY: a read-only NIU counter.
-        unsafe { read_volatile(reg(niu, niu::WR_ACK_RECEIVED)) }
-    }
-
-    /// Wait until every response-marked request issued under `txn` has
-    /// completed, on NoC #0 and, once anything has gone out on it, NoC #1.
-    /// Exact, because `issue` never lets more than the cap be in flight on
-    /// either. It leaves each ID's room as it was: too small now, which costs
-    /// the next issue at the cap one counter read, and keeps this loop the
-    /// same as before there was a cap.
-    ///
-    /// One copy, in `.text.hot` beside the move path that calls it from every
-    /// waiting entry kind, rather than inlined at each.
-    #[inline(never)]
-    #[link_section = ".text.hot"]
-    pub fn wait(txn: TxnId) {
-        drain(Niu::Noc0, txn);
-        if *noc1_used() {
-            drain_noc1(txn);
-        }
-    }
-
-    /// NoC #1's half of [`wait`], out of line: the inlined wait stays one
-    /// load and one branch longer than NoC #0's loop alone.
-    #[inline(never)]
-    fn drain_noc1(txn: TxnId) {
-        drain(Niu::Noc1, txn);
-    }
-
-    #[inline(always)]
-    fn drain(niu: Niu, txn: TxnId) {
-        // SAFETY: a read-only NIU counter.
-        unsafe { while read_volatile(reg(niu, niu::reqs_outstanding(txn))) & 0xFF != 0 {} }
-    }
-
-    /// Wait for the initiator whose command register is `command` to be free for a read of `txn`'s.
-    /// In a `profile` image a wait is clocked ([`register`]), but only where the first look finds the
-    /// register busy: a free one costs what it does without.
-    ///
-    /// # Safety
-    ///
-    /// `command` is an initiator's `CMD_CTRL` on this tile.
-    #[inline(always)]
-    unsafe fn until_free(command: *mut u32, txn: TxnId) {
-        #[cfg(not(feature = "profile"))]
-        {
-            let _ = txn;
-            while read_volatile(command) & 1 != 0 {}
-        }
-        #[cfg(feature = "profile")]
-        if read_volatile(command) & 1 != 0 {
-            // Not a Rust call: though rarely made, one would have every path that reads inlined
-            // save its registers around it, in an image that has no room for that.
-            core::arch::asm!(
-                "jal t0, {wait}",
-                wait = sym wait_free,
-                inout("t1") command => _,
-                inout("t2") txn.index() => _,
-                out("t0") _,
-                out("t3") _,
-                out("t4") _,
-                options(nostack),
-            );
-        }
-    }
-
-    /// [`until_free`] where the first look found the register busy: adds the wait to [`REGISTER`].
-    /// Returns through `t0`, takes the register's address in `t1` and the transaction ID in `t2`,
-    /// and changes nothing but these, `t3` and `t4`.
-    #[cfg(feature = "profile")]
-    #[unsafe(naked)]
-    unsafe extern "C" fn wait_free() {
-        core::arch::naked_asm!(
-            "lui t3, %hi({clock})",
-            "lw t3, %lo({clock})(t3)",
-            "1:",
-            "lw t4, 0(t1)",
-            "andi t4, t4, 1",
-            "bnez t4, 1b",
-            "lui t4, %hi({clock})",
-            "lw t4, %lo({clock})(t4)",
-            "sub t3, t4, t3",
-            "slli t2, t2, 2",
-            "lui t4, %hi({waited})",
-            "add t4, t4, t2",
-            "lw t2, %lo({waited})(t4)",
-            "add t2, t2, t3",
-            "sw t2, %lo({waited})(t4)",
-            "jr t0",
-            clock = const tt_isa::tensix::timestamper::WALL_CLOCK_L as u32,
-            waited = sym REGISTER,
-        )
-    }
-
-    /// The cycles reads of each transaction ID waited for a busy command register.
-    #[cfg(feature = "profile")]
-    #[link_section = ".local"]
-    static mut REGISTER: [u32; 16] = [0; 16];
-
-    /// The cycles `txn`'s reads have waited for a busy command register since the caller last set
-    /// this to 0.
-    #[cfg(feature = "profile")]
-    #[inline(always)]
-    pub fn register(txn: TxnId) -> &'static mut u32 {
-        // SAFETY: as `in_flight`.
-        unsafe { &mut *core::ptr::addr_of_mut!(REGISTER[txn.index()]) }
-    }
-}
+pub use cell::LocalCell;

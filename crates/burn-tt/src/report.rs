@@ -2,7 +2,7 @@
 //!
 //! Generated dispatch (`xtask/src/gen_burn.rs`) opens an [`enter`] guard
 //! for native and unsupported methods. Async methods enter when polled.
-//! Downloads and uploads (`server.rs`) are charged
+//! Downloads and uploads (`server/client/transfer.rs`) are charged
 //! to the innermost op running on the calling thread, and the tensor
 //! constructors (`tensor.rs`) say whether an op's result was made on the
 //! device or on the host. [`report`] is the process-wide table; [`with_report`]
@@ -42,7 +42,7 @@ pub struct OpStat {
     pub uploads: u64,
     pub uploaded: u64,
     /// Bytes a host-staged matmul copied to the device and back: operands
-    /// that were not resident, per batch element (`ops.rs`'s batched path).
+    /// that were not resident, per batch element (`ops/matmul.rs`'s batched path).
     pub staged: u64,
     /// Calls dispatched through the explicit matrix elementwise route.
     pub matrix_eltwise: u64,

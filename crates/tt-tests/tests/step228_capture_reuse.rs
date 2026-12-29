@@ -132,7 +132,7 @@ fn chain(s: &mut S<'_>, x: &DramTensor) -> DramTensor {
     y
 }
 
-fn free_total(s: &S<'_>) -> u64 {
+fn free_total(s: &mut S<'_>) -> u64 {
     s.dram_free_bytes_by_channel().unwrap().1
 }
 

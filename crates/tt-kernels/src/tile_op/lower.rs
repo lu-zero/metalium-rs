@@ -823,8 +823,9 @@ fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Ve
                 });
             }
             // A decode step's block: `B`'s halves of the unit's first two chunks, each chunk's own
-            // record split in two, `B`'s reads ahead and `A`'s in place. Both or neither, by where
-            // the first chunk's half, the lower one, lies: only its list waits for the reads.
+            // record split in two, `B`'s reads ahead and `A`'s in place. The first chunk's
+            // half is the upper one (`matmul::BlockStreamLayout::placed`), so it alone may be free: the
+            // second's goes with it or not at all, and only the first's list waits for the reads.
             let led = matches!(steps.first(),
                 Some(Step::List { what, .. }) if *what == tensor::BUSY_PREFETCH);
             let block_ahead = matches!(combine, Combine::L1Halves { .. })

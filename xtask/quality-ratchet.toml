@@ -1,0 +1,227 @@
+# Ceilings of `cargo xtask check-quality`, one table a crate. `--help` says what each count is.
+#
+# They only go down: `cargo xtask check-quality --tighten` lowers each to the present count and never raises one. Raising
+# one by hand needs a reason in the pull request.
+#
+# `expects` and `panics` count only where a request, a file or the hardware can be at fault, so a 0 elsewhere says nothing.
+#
+# `[crates.<name>.lines]` lists the files over 2,500 lines, tests not counted, each with the reason in a comment.
+#
+# On a merge conflict keep either side, then run `--tighten` on the merged tree.
+
+[crates.burn-tt]
+clippy_allows = 9
+env_reads = 36
+expects = 0
+many_arguments = 46
+panics = 0
+undocumented_unsafe = 0
+unwraps = 41
+
+[crates.burn-tt-conformance]
+clippy_allows = 26
+env_reads = 0
+expects = 0
+many_arguments = 0
+panics = 0
+undocumented_unsafe = 0
+unwraps = 0
+
+[crates.tt-device]
+clippy_allows = 0
+env_reads = 0
+expects = 8
+many_arguments = 0
+panics = 0
+undocumented_unsafe = 0
+unwraps = 0
+
+[crates.tt-dummy]
+clippy_allows = 0
+env_reads = 2
+expects = 0
+many_arguments = 0
+panics = 0
+undocumented_unsafe = 0
+unwraps = 4
+
+[crates.tt-firmware]
+clippy_allows = 1
+env_reads = 4
+expects = 0
+many_arguments = 9
+panics = 0
+undocumented_unsafe = 53
+unwraps = 2
+
+[crates.tt-firmware-images]
+clippy_allows = 0
+env_reads = 10
+expects = 0
+many_arguments = 0
+panics = 0
+undocumented_unsafe = 0
+unwraps = 10
+
+[crates.tt-isa]
+clippy_allows = 2
+env_reads = 0
+expects = 0
+many_arguments = 4
+panics = 0
+undocumented_unsafe = 0
+unwraps = 1
+
+[crates.tt-kernels]
+clippy_allows = 19
+env_reads = 56
+expects = 0
+many_arguments = 126
+panics = 0
+undocumented_unsafe = 1
+unwraps = 843
+
+[crates.tt-kmd]
+clippy_allows = 0
+env_reads = 1
+expects = 0
+many_arguments = 1
+panics = 0
+undocumented_unsafe = 0
+unwraps = 1
+
+[crates.tt-layout]
+clippy_allows = 0
+env_reads = 0
+expects = 0
+many_arguments = 0
+panics = 0
+undocumented_unsafe = 0
+unwraps = 0
+
+[crates.tt-mnist]
+clippy_allows = 0
+env_reads = 2
+expects = 0
+many_arguments = 4
+panics = 0
+undocumented_unsafe = 0
+unwraps = 5
+
+[crates.tt-models]
+clippy_allows = 4
+env_reads = 5
+expects = 6
+many_arguments = 25
+panics = 2
+undocumented_unsafe = 0
+unwraps = 53
+
+[crates.tt-quant]
+clippy_allows = 0
+env_reads = 0
+expects = 1
+many_arguments = 1
+panics = 0
+undocumented_unsafe = 0
+unwraps = 6
+
+[crates.tt-serve]
+clippy_allows = 1
+env_reads = 0
+expects = 16
+many_arguments = 0
+panics = 5
+undocumented_unsafe = 0
+unwraps = 10
+
+[crates.tt-tests]
+clippy_allows = 14
+env_reads = 15
+expects = 0
+many_arguments = 0
+panics = 0
+undocumented_unsafe = 6
+unwraps = 150
+
+[crates.tt-ttsim]
+clippy_allows = 0
+env_reads = 4
+expects = 0
+many_arguments = 0
+panics = 0
+undocumented_unsafe = 12
+unwraps = 0
+
+[crates.tt-ttsim-sys]
+clippy_allows = 0
+env_reads = 0
+expects = 0
+many_arguments = 0
+panics = 0
+undocumented_unsafe = 2
+unwraps = 0
+
+[crates.xtask]
+clippy_allows = 0
+env_reads = 16
+expects = 0
+many_arguments = 0
+panics = 0
+undocumented_unsafe = 0
+unwraps = 79
+
+# Names in backticks in the documentation that are no files of this repository, and where the files are. A name ends a
+# path; one that ends in `/` starts it.
+[external]
+"Alignment.md" = "tt-isa-documentation"
+"Bits32.py" = "tt-isa-documentation"
+"Caches.md" = "tt-isa-documentation"
+"Dst.md" = "tt-isa-documentation"
+"EthernetTxRx.md" = "tt-isa-documentation"
+"FLA/" = "flash-linear-attention"
+"FULL_blackhole_bfloat16_8192.md" = "tt-metal"
+"GEMM_FLOPS.md" = "tt-metal"
+"Glossary.md" = "tt-isa-documentation"
+"InstructionCache.md" = "tt-isa-documentation"
+"MOVA2D.md" = "tt-isa-documentation"
+"MSICatcher.md" = "tt-isa-documentation"
+"MemoryMap.md" = "tt-isa-documentation"
+"PACR.md" = "tt-isa-documentation"
+"PERF.md" = "tt-metal"
+"PIC.md" = "tt-isa-documentation"
+"RNMIs.md" = "tt-isa-documentation"
+"SGL/" = "sglang"
+"Saturating_DRAM_bandwidth.md" = "tt-metal"
+"ScalarUnit.md" = "tt-isa-documentation"
+"SoftReset.md" = "tt-isa-documentation"
+"TLBWindows.md" = "tt-isa-documentation"
+"TTM/" = "tt-metal"
+"TensixTile/L1.md" = "tt-isa-documentation"
+"UNPACR_Regular.md" = "tt-isa-documentation"
+"VLLM/" = "vllm"
+"accuracy_tips.md" = "tt-metal"
+"attn.in" = "a part of a profiled layer, not a file"
+"chunk_fwd.py" = "flash-linear-attention"
+"chunk_fwd_intra.py" = "flash-linear-attention"
+"chunk_o.py" = "flash-linear-attention"
+"dflash/model.py" = "z-lab/dflash"
+"fused_moe.py" = "vllm"
+"gdn_chunk_cutedsl/kernel_kkt_inv_uw.py" = "vllm"
+"libttsim_api.md" = "ttsim"
+"llms.md" = "tt-metal"
+"mlp.in" = "a part of a profiled layer, not a file"
+"model_config.py" = "tt-metal"
+"models/README.md" = "tt-metal"
+"muse-glimmer/tests/dflash_reference.py" = "executorch"
+"pipeline_moss_image.py" = "the MOSS-Image checkpoint"
+"prefetcher_matmul_design.md" = "tt-metal"
+"test_all_ethernet_links_bandwidth.py" = "tt-metal"
+"test_dram_sharded_then_1d_matmul.py" = "tt-metal"
+"test_matmul_run_to_run_determinism.py" = "tt-metal"
+"test_moreh_microbenchmark.py" = "tt-metal"
+"test_perf_device_resnet50.py" = "tt-metal"
+"tt/mlp.py" = "tt-metal"
+"tt_moe.py" = "tt-metal"
+"tt_routed_expert.py" = "tt-metal"
+"vit/blackhole/README.md" = "tt-metal"

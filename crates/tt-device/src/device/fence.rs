@@ -40,9 +40,17 @@ use crate::{Device, Window};
 use crate::{Result, Transport, TransportError};
 use tt_isa::noc::{NocCoord, NocId};
 
-/// The dword that holds the last byte of `[address, address + len)`.
-fn last_word(address: u64, len: usize) -> u64 {
-    (address + len as u64 - 1) & !3
+/// The dword that holds the last byte of `[address, address + len)`, `None` of
+/// an empty range. A range that leaves the address space is refused.
+fn last_word(window: &Window, address: u64, len: usize) -> Result<Option<u64>> {
+    let end = address
+        .checked_add(len as u64)
+        .ok_or(TransportError::OutOfBounds {
+            bar: window.kind().bar(),
+            offset: address,
+            len: len as u64,
+        })?;
+    Ok((len > 0).then(|| (end - 1) & !3))
 }
 
 fn dword_only(window: &Window, address: u64, len: usize) -> Result<()> {
@@ -106,26 +114,27 @@ impl<'w, N: NocId> FencedWrite<'w, N> {
     /// Check everything, write everything in order, read back once.
     ///
     /// Every refusal -- a foreign window, the local-data-RAM aperture, a
-    /// misaligned write or fence word -- happens before the first write, so a
-    /// refused batch changes nothing. A failed write returns its error and reads
-    /// nothing back: there is no ordering to claim. An empty batch is a no-op
-    /// with no traffic.
+    /// misaligned write or fence word, one that leaves the address space --
+    /// happens before the first write, so a refused batch changes nothing. A
+    /// failed write returns its error and reads nothing back: there is no
+    /// ordering to claim. An empty batch is a no-op with no traffic.
     pub fn commit<T: Transport>(self, dev: &mut Device<T>) -> Result<()> {
         dev.check_owned(self.window)?;
+        let mut last = None;
         for (address, data) in &self.writes {
             dword_only(self.window, *address, data.len())?;
             refuse_local_ram_aperture(*address, data.len())?;
+            last = last_word(self.window, *address, data.len())?.or(last);
         }
         if let Some(at) = self.fence_at {
             dword_only(self.window, at, 4)?;
             refuse_local_ram_aperture(at, 4)?;
+            last_word(self.window, at, 4)?;
         }
-        let Some((last_at, last)) = self.writes.iter().rfind(|(_, d)| !d.is_empty()) else {
+        let Some(last) = last else {
             return Ok(());
         };
-        let fence = self
-            .fence_at
-            .unwrap_or_else(|| last_word(*last_at, last.len()));
+        let fence = self.fence_at.unwrap_or(last);
         for (address, data) in &self.writes {
             if !data.is_empty() {
                 dev.write_unchecked(self.window, self.coord, *address, data)?;
@@ -179,12 +188,12 @@ impl<T: Transport> Device<T> {
     ) -> Result<()> {
         refuse_non_l1(coord, address, data.len())?;
         self.check_owned(window)?;
-        if data.is_empty() {
+        let Some(last) = last_word(window, address, data.len())? else {
             return Ok(());
-        }
+        };
         self.write_memory(window, coord, address, data)?;
         let mut word = [0u8; 4];
-        self.read_memory(window, coord, last_word(address, data.len()), &mut word)
+        self.read_memory(window, coord, last, &mut word)
     }
 
     /// A posted write of *memory* at any tile -- not only Tensix L1 -- and then
@@ -200,12 +209,12 @@ impl<T: Transport> Device<T> {
     ) -> Result<()> {
         refuse_local_ram_aperture(address, data.len())?;
         self.check_owned(window)?;
-        if data.is_empty() {
+        let Some(last) = last_word(window, address, data.len())? else {
             return Ok(());
-        }
+        };
         self.write_unchecked(window, coord, address, data)?;
         let mut word = [0u8; 4];
-        self.read_unchecked(window, coord, last_word(address, data.len()), &mut word)
+        self.read_unchecked(window, coord, last, &mut word)
     }
 }
 
@@ -346,6 +355,67 @@ mod tests {
             .unwrap_err();
         assert!(matches!(e, TransportError::Hazard { .. }), "{e}");
         assert_eq!(d.traffic(), before);
+    }
+
+    /// A write whose end wraps around the address space is refused with nothing of its batch sent,
+    /// the writes before it included.
+    #[test]
+    fn a_range_past_the_address_space_is_refused_before_any_traffic() {
+        let mut d = device();
+        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+        let before = d.traffic();
+        for at in [u64::MAX - 7, u64::MAX - 3] {
+            let batch = FencedWrite::new(&w, tile())
+                .word(0x1000, 1)
+                .bytes(at, &[0; 8])
+                .commit(&mut d);
+            for r in [batch, d.write_range_fenced(&w, tile(), at, &[0; 8])] {
+                let e = r.unwrap_err();
+                assert!(
+                    matches!(e, TransportError::OutOfBounds { .. }),
+                    "{at:#x}: {e}"
+                );
+            }
+        }
+        let fence = FencedWrite::new(&w, tile())
+            .word(0x1000, 1)
+            .fence_at(u64::MAX - 3);
+        let e = fence.commit(&mut d).unwrap_err();
+        assert!(matches!(e, TransportError::OutOfBounds { .. }), "{e}");
+        assert_eq!(d.traffic(), before, "nothing may be sent");
+    }
+
+    /// A GDDR write of any length is read back through every endpoint of NoC #0's: a mover may
+    /// read through any of them.
+    #[test]
+    fn a_gddr_write_is_fenced_through_every_port_however_short() {
+        use tt_isa::noc::niu::Niu;
+        let mut d = device();
+        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+        let ch = d.dram_grid(&w).unwrap().channel(0).unwrap();
+        let ports = (0..tt_isa::dram::PORTS)
+            .filter(|&p| ch.endpoint(Niu::Noc0, p).is_some())
+            .count();
+        assert!(ports > 1);
+        for (at, len, last) in [
+            (0x1000, 1, 0x1000),
+            (0x1001, 3, 0x1000),
+            (0x1002, 3, 0x1004),
+            (0x1000, 4, 0x1000),
+            (0x1000, 6, 0x1004),
+            (0x1000, 64, 0x103C),
+        ] {
+            d.transport().log.clear();
+            let data = vec![0x5A; len];
+            let range = ch.range(at, len as u64).unwrap();
+            d.dram_write(&w, range, &data).unwrap();
+            let mut want = vec![(true, at, len)];
+            want.extend(vec![(false, last, 4); ports]);
+            assert_eq!(d.transport().log, want, "{len} bytes at {at:#x}");
+        }
+        d.transport().log.clear();
+        d.dram_write(&w, ch.range(0x1000, 0).unwrap(), &[]).unwrap();
+        assert!(d.transport().log.is_empty(), "nothing to fence");
     }
 
     #[test]

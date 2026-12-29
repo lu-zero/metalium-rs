@@ -12,23 +12,26 @@ curl -N localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   -d '{"model":"smollm2-1.7b-instruct","stream":true,"messages":[{"role":"user","content":"Hi"}]}'
 ```
 
-It serves once the model is loaded and its traces are built: about 2 minutes for SmolLM2-1.7B, 5 (its choices and
-plans cached) to 9 for Qwen4 at 128k, 15 for Inkling, 25 for Muse Glimmer at 256k. Until then it answers every request
-with 503 and `retry-after`, so an open port does not mean that it is ready: ask `/health` for a 200. It holds its cards for as long as
-it runs, and knows nothing of other programs' locks on them.
+It serves once the model is loaded and its traces are built: about 2 minutes for SmolLM2-1.7B, 4 (its choices and plans
+cached) to 9 for Qwen4 at 128k, 15 for Inkling, 13 for Muse Glimmer at 256k with nothing cached. **It keeps its traces**
+beside the weights, in `vendor/weights/.trace-snapshots`, and every later start of the same build and settings takes under
+a minute for Qwen4 and Muse Glimmer. They take 11 and 10 GB of disk, 40 GB at most for all setups, and old ones are
+removed; `TT_TRACE_SNAPSHOTS=0` turns it off ([trace
+snapshots](../../docs/guide/traced-execution.md#trace-snapshots)). Until it is ready it answers every request with 503 and `retry-after`, so an open port does not mean that it is ready: ask `/health`
+for a 200. It holds its cards for as long as it runs, and knows nothing of other programs' locks on them.
 
 ## Models
 
-| `--model` | Cards (`--topology`) | Default context | Longest | Prompt chunks | Slots | Tools |
+| `--model` | Cards (`--layout`) | Default context | Longest | Prompt chunks | Slots | Tools |
 |---|---|---|---|---|---|---|
 | [`smollm2-1.7b-instruct`](../tt-models/src/llama/README.md) | `0`, or `tp:0,1` | 4,096 | 8,192 | by context, 64 to 1,024; 32 on two cards | 1 | no |
 | [`qwen3.5-4b`](../tt-models/src/qwen35/README.md) | `0` | 4,096 | 262,144 | by context; 32 on two cards | 1 | yes |
 | [`inkling-2-mini`](../tt-models/src/inkling/README.md) | `tp:0,1`; `0` only with `--experts bfp4` | 2,048 | 1,048,576 | 8 | 1 | yes |
-| [`qwen4-35b-a3b`](../tt-models/src/qwen4/README.md) | `pipeline:0,1`, half the layers a card | 9,216 | 1,048,576 | 64, 256, 1,024; past 24,576 positions 1,024 alone | 1, or more | yes |
-| [`muse-glimmer-1.5`](../tt-models/src/glimmer/README.md) | `tp:0,1` | 262,144 | 1,048,576 | 128, 960 | 4 | yes, not enforced |
+| [`qwen4-35b-a3b`](../tt-models/src/qwen4/README.md) | `pipeline:0,1`, half the layers a card; three or four cards by the same rule | 9,216 | 1,048,576 | 64, 256, 1,024; past 24,576 positions 1,024 alone | 1, or more | yes |
+| [`muse-glimmer-1.5`](../tt-models/src/glimmer/README.md) | `tp:0,1` | 262,144 | 1,048,576 | 128, 960 | 4 | yes |
 
 - *Longest* is what the model was trained for; more is refused at once. What the cards hold is less and found by
-  building: a context that does not fit is an error that says what would need less memory. Inkling needs `--topology
+  building: a context that does not fit is an error that says what would need less memory. Inkling needs `--layout
   tp:0,1` given: its default is one card, which its default experts do not fit.
 - All run under the performance contract
   ([ADR 0006](../../docs/adr/0006-two-numeric-contracts-reference-and-performance.md)).
@@ -43,15 +46,16 @@ it runs, and knows nothing of other programs' locks on them.
 | Option | Default | |
 |---|---|---|
 | `--model <name>` | required | |
-| `--topology <cards>` | the table above | `0`, `tp:0,1`, `pipeline:0,1` |
+| `--layout <cards>` (`--topology`) | the table above | `0`, `tp:0,1`, `pipeline:0,1`: any cards, in the order given ([layouts](../../docs/guide/multi-card.md#which-split)) |
 | `--context <n>` (`--max-len`) | the table above | `9216`, `32k`, `1m` (`k` is 1,024) |
 | `--chunks <a,b,..>` | the table above | prompt chunk sizes |
 | `--experts <format>` | `bfp8` | Inkling's experts: `bfp8` or `bfp4` |
+| `--quantized <dir>` | BFP8 throughout | Muse Glimmer's matrices in fewer bits, as [`tt-quant export`](../tt-quant/README.md) wrote them: less memory and a faster token for some accuracy, which is said at the start |
 | `--slots <n>` | 4 for Muse Glimmer, else 1 | requests decoded at once, each with the whole context (Muse Glimmer, Qwen4) |
 | `--decode-share <x>` | 0.5 | the share of the time replies keep while a prompt is read, 0 to 0.9 |
 | `--keep <GB>` | what is free, less 2 GB | each card's memory for earlier conversations |
 | `--keep-host <GB>` | a quarter of what is available | the host's memory for conversations the cards have dropped |
-| `--guess on\|off` | on for Qwen4 | guess tokens with the model's own layer for it (Qwen4) |
+| `--guess on\|off\|n` | on for Qwen4 and Muse Glimmer | guess a request's next tokens and have the model check them, `n` a pass (Qwen4 3; Muse Glimmer 8, or 4 or 16, with `fetch-weights --model muse-glimmer-1.5-assistant`) |
 | `--bind <addr>` | `127.0.0.1:8000` | |
 | `--grace <seconds>` | 30 | how long replies may go on after a stop |
 | `--queue <n>` | 32 | requests that may wait for their first token; one more is a 429 |
@@ -59,6 +63,7 @@ it runs, and knows nothing of other programs' locks on them.
 | `--same-calls <n>` | off | refuse an agent that made the same calls `n` times in a row with the same results |
 | `--api-key-file <file>` | none | the key clients have to give |
 | `--record <dir>` | off | keep every request and reply |
+| `--log <what>` | `info` | what is said on standard error ([below](#when-a-client-is-refused)) |
 | `--weights <dir>` | this repository's `vendor/weights` | a directory a model in it |
 | `--config <file>` | | these options from a TOML file; the command line counts over it |
 | `--check` | | say what is missing to start, open no card, end |
@@ -99,6 +104,41 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8000 ANTHROPIC_AUTH_TOKEN=none ANTHROPIC_MOD
   "models": {"qwen4-35b-a3b": {"name": "Qwen4", "limit": {"context": 131072, "output": 16384}}}}}}
 ```
 
+**Zed** (`settings.json`), over `/v1/chat/completions`:
+
+```json
+{"language_models": {"openai_compatible": {"tt": {"api_url": "http://127.0.0.1:8000/v1",
+  "available_models": [{"name": "muse-glimmer-1.5", "max_tokens": 262144, "max_output_tokens": 32768,
+    "capabilities": {"tools": true, "images": false, "parallel_tool_calls": true,
+      "prompt_cache_key": false, "chat_completions": true, "interleaved_reasoning": true}}]}}}}
+```
+
+`name` is the served model's, as `/v1/models` has it. Zed sends nothing until it has a key, so give it any (its settings, or
+`TT_API_KEY` for a provider called `tt`) where the server asks for none.
+
+### When a client is refused
+
+Every request that is refused or fails is a line on standard error: who asked for what, and why not.
+
+```text
+WARN request{n=11}: tt_serve::log: refused: POST /v1/chat/completions from 10.0.0.2:59964 (Zed/1.33.0): 404 Not Found: model_not_found (model): the model `Glimmer` is not served here; this server serves `muse-glimmer-1.5`
+```
+
+| `--log` | What it adds |
+|---|---|
+| `warn` | requests refused or failed; cards or memory that did not do as they should |
+| `info` | how each reply ended, and the server's start and stop |
+| `debug` | each request as it comes, with every text in it replaced by its length; its prompt's tokens and sampler; each answer's status and time |
+| `trace` | each request's body whole, prompts and files included |
+
+- All lines of a request have its number, `request{n=..}`. Keys are in none. A reason may quote the value it refuses.
+- Levels by module are taken as well: `--log info,tt_serve::log=trace,hyper=debug`.
+- **No line at all**, not even at `debug`, is a request that never came: another address or port, the client's own
+  settings, or no key given to a client that wants one.
+- `--record` keeps the replies too, but only of requests that came with the key and once the model was loaded.
+- A server with its cards open takes minutes to start again: to try a client's settings, `tt-serve-scripted --log debug`
+  answers as the same model would, [with no card](#with-no-card).
+
 ## As a service
 
 ```bash
@@ -122,6 +162,9 @@ api-key-file = "/home/me/.config/tt-serve/key"
   or `x-api-key`). Every route but `/health` asks for it. There is no TLS: listen on another address than this
   machine's own only with a key, on a network you trust.
 - The unit runs `--check` first, starts the server again 30 s after an error, and gives a stop 15 minutes.
+- After a server that failed with its cards open the unit runs `tt-smi -r`, which resets every card of the machine;
+  name this server's in the unit where others are used by something else. `tt-smi` is taken from the path or from
+  `~/.tenstorrent-venv/bin`.
 - Without `--weights` the server reads the repository it was built in, which then has to stay.
 
 **Stopping.** Ctrl-C or `SIGTERM`. It takes no new request (503), gives the replies under way `--grace` seconds, then
@@ -130,8 +173,9 @@ under way: a long prompt on a model of one slot is one call, up to minutes. Stop
 step under way. **Do not `kill -9` it**, and give a supervisor a timeout that covers this: a process killed with its
 cards open can leave them needing a reset.
 
-**A lost card** ends the server with status 1, after every request it holds has failed: the device's error stays until
-a new process attaches it.
+**A lost card** ends the server with status 1, after every request it holds has failed. The cards then have to be reset,
+all of them in one call, before another server can be sure to start: the unit above does it. Status 2 is a server that
+ended before it opened a card, one that another process uses among the reasons.
 
 ## Several models behind one address
 
@@ -144,8 +188,9 @@ tt-serve-switch --models ~/.config/tt-serve/models
   which takes minutes. `GET /v1/models` lists all, the one that is there with `"loaded": true`. A client that streams
   gets an event every 15 s while it waits.
 - Each file has the options of that model's `tt-serve`. The address and the key are the switch's own: `--bind`,
-  `--api-key-file`, `--grace`, `--inner` (where the model's server listens, `127.0.0.1:8010`), `--server` (the
-  program), `--config`.
+  `--api-key-file`, `--log`, `--grace`, `--inner` (where the model's server listens, `127.0.0.1:8010`), `--server` (the
+  program), `--config`, `--reset` (the command that resets the cards after a model's server that failed:
+  `--reset "tt-smi -r"`).
 - A model gives way once it has been idle for `--hold` seconds (300), or once another has waited that long; never
   within a reply. Agents on two models at once therefore take turns, each losing a load's time at every change: give
   agents that work together one model.
@@ -170,6 +215,22 @@ tt-serve-replay --record ~/tt-record --at 127.0.0.1:8000 --greedy    # ask it al
   run.
 - To compare two models or builds, replay one record against each with `--greedy` (`--model` asks for another model
   than the recorded one).
+
+### Whether its answers are right
+
+`tt-serve-answers` asks tasks with known answers: Python and Rust functions, which are run against their tests in a
+sandbox (`bwrap`), and tool calls, compared with the ones wanted. Two servers of one model that differ in something small,
+like the formats of its weights, are compared task by task, with the chance of so one-sided a difference between equals.
+
+```bash
+D=target/tasks    # humaneval/HumanEval.jsonl; multipl-e/rs-0.json, rs-100.json; bfcl/<set>.json, <set>.answers.json
+tt-serve-answers ask --at 127.0.0.1:8000 --model muse-glimmer-1.5 --tasks $D --to a.jsonl    # goes on where it stopped
+tt-serve-answers score --tasks $D --from a.jsonl --against b.jsonl                           # needs no server
+```
+
+The sets are OpenAI's HumanEval, its Rust translation in MultiPL-E (`humaneval-rs`, two pages of the Hugging Face datasets
+server's `rows`), and version 3 of the Berkeley Function-Calling Leaderboard (`BFCL_v3_<set>.json` and its
+`possible_answer`).
 
 ## With no card
 
@@ -260,8 +321,8 @@ cargo run -p tt-serve --release --bin tt-serve-soak -- --model muse-glimmer-1.5 
   one of full length.
 - **An agent that goes round in a circle** (the same calls in a row with the same results) is named in the log at 4
   times, 8, 16 and so on. With `--same-calls <n>` its request is refused from the n-th on, which ends the agent's run.
-- **What it is doing:** a line on standard error as each request ends (how, tokens in, cached and out, seconds to the first,
-  milliseconds a token; never its text), and `/metrics`, each name after `tt_serve_`:
+- **What it is doing:** a line on standard error as each reply ends (how, tokens in, cached and out, seconds to the first,
+  milliseconds a token; never its text) and for each request [refused](#when-a-client-is-refused), and `/metrics`, each name after `tt_serve_`:
 
   | Metric | |
   |---|---|
@@ -281,9 +342,10 @@ cargo run -p tt-serve --release --bin tt-serve-soak -- --model muse-glimmer-1.5 
 | `slots` | `SlotDecoder` and the loop: prompts a chunk at a time, one step for every slot, the policy between them, resuming. Its header has the rules |
 | `engine` | `Job`, `Event`, `Decoder` (a generator of one sequence), and the adapters that give one, or a pipeline of several slots, to the loop |
 | `models` | `Model`, `EngineConfig` (checked before loading), and each model loaded as its benches load it, on an engine thread that owns the cards |
-| `api` | Router, Chat Completions and Completions; under it `reply` (a reply as parts opened and closed in turn), `responses`, `messages` |
-| `watch`, `stuck` | The log line, the counts, the queue's limit, a reply that repeats itself; an agent in a circle |
-| `record`, `score` | Requests and replies as files; how good a reply is |
+| `api` | Router; under it `listen` (the address, from before the engine to after it), `request` (settings, tools and formats, checked), `progress` (a request on the engine), `completions` (Chat Completions and Completions), `reply` (a reply as parts opened and closed in turn), `responses`, `messages` |
+| `log` | What is said on standard error; the outermost layer, which numbers each request and says why one was refused |
+| `watch`, `stuck` | A reply's own log line, the counts, the queue's limit, a reply that repeats itself; an agent in a circle |
+| `record`, `score` | Requests and replies as files; how good a reply is (`tt-serve-replay`, `tt-serve-answers`) |
 | `service`, `stop`, `switch` | Options from a file, the key, what is missing to start; signals; several models behind one address |
 | `scripted` | Written replies in place of a model, in its own markup |
 
@@ -294,16 +356,16 @@ reading it.
 ### Adding a model
 
 Pin its `tokenizer.json` and chat template beside its weights. Then add its `Model` variant with every default in
-`src/models.rs` (family, cards, context, chunks, trained length), its loading in `with_decoder` or `with_slots`, and
-its `Family` in `src/text.rs` if its replies are marked in a new way. For tools, a `Format` in `src/tools/`, what
-opens a call in `Text::open`, and its `Markup` in `src/grammar.rs`. Hold its chat template to the reference's ids
-(`reference/*.py`, `tests/text_against_huggingface.rs`) and give it a gate in `silicon_serve`.
+`src/models.rs` (family, cards, context, chunks, trained length), its loading in `with_decoder` or `with_slots`
+(`src/models/load.rs`), and its `Family` in `src/text.rs` if its replies are marked in a new way. For tools, a `Format`
+in `src/tools/`, what opens a call in `Text::open`, and its `Markup` in `src/grammar.rs`. Hold its chat template
+to the reference's ids (`reference/*.py`, `tests/text_against_huggingface.rs`) and give it a gate in `silicon_serve`.
 
 ## Tests
 
 | Where | What |
 |---|---|
-| `tests/http_api.rs`, the modules' own tests | The APIs and the loop over canned decoders and a clock |
+| `tests/http_api/`, the modules' own tests | The APIs and the loop over canned decoders and a clock |
 | `tests/text_against_huggingface.rs`, `tests/grammar.rs` | Prompts to the reference's ids, replies routed; whatever a grammar allows is read as a call (`--features weights`) |
 | `tests/switch.rs`, `tests/signals.rs` | The switch over scripted servers; signals |
 | `tests/clients.rs` | The Codex, Claude Code and opencode installed here, each reading a file through a tool call (`-- --ignored --nocapture`) |

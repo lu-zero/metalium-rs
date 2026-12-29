@@ -15,6 +15,11 @@ pub fn operation(kind: u32) -> Option<(u32, bool)> {
     }
 }
 
+/// Division and remainder, which read whole tensors and not blocks of them.
+pub fn divides(kind: u32) -> bool {
+    operation(kind).is_some_and(|(op, _)| op == 15 || op == 16)
+}
+
 /// LReg::L2 = op(LReg::L0, LReg::L1), LReg::L3..LReg::L7 scratch. Counts wrap modulo 32.
 pub fn body(p: &mut Program, op: u32) {
     match op {

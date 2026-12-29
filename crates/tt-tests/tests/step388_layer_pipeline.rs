@@ -23,7 +23,8 @@
 //! Negative controls: a hop into the buffers in another order, a hop left out, and two chunks'
 //! slots exchanged each give other bits; other noise gives other tokens.
 
-use burn::tensor::{Tensor, TensorData};
+use burn::tensor::{FloatDType, Tensor, TensorData, TensorPrimitive};
+use burn_tt::mesh_group::GroupStateTraces;
 use burn_tt::mesh_pair::{run_slot, send_into, Slot};
 use burn_tt::snapshot::{self, Identity};
 use burn_tt::{InputPayload, OutputPayload, SharedStateTraces, TtBackend, TtDevice, TtTensor};
@@ -102,6 +103,36 @@ fn a_hop_copies_each_tensor_into_the_other_cards_buffers() {
         let u = native(on(&values(n, 2), shape, &d[1]));
         assert!(send_into(std::slice::from_ref(&t), std::slice::from_ref(&t)).is_err());
         assert!(send_into(&[t.clone(), t], &[u]).is_err());
+    });
+}
+
+/// A group's trace reads a BF16 output widened to F32, as one card's trace does: every value here is
+/// a BF16 one, so it comes back exactly.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "ttsim refuses a BF16 result (docs/learnings/ttsim-divergence.md, row 117)"
+)]
+fn a_group_s_bf16_output_is_read_as_f32() {
+    with_mesh_pair(Config::default(), |d| {
+        let zeros = vec![0.0; CHUNK[0] * CHUNK[1]];
+        let one = |d: &TtDevice| [native(on(&zeros, CHUNK, d))];
+        let (x, state): (Vec<_>, Vec<_>) = d.iter().map(|d| (one(d), one(d).to_vec())).unzip();
+        let mut set = GroupStateTraces::new(d, state.clone()).unwrap();
+        let of = |t: &TtTensor| T2::from_primitive(TensorPrimitive::Float(t.clone()));
+        let half = |t: &TtTensor| native(of(t).mul_scalar(0.5).cast(FloatDType::BF16));
+        let step = || {
+            let outs: Vec<_> = x.iter().map(|x| vec![half(&x[0])]).collect();
+            (outs, state.clone())
+        };
+        set.capture(0, &x, step).unwrap();
+        let v = |c: usize| (0..zeros.len()).map(move |i| ((i + c) % 64) as f32);
+        let inputs = (0..2).map(|c| vec![InputPayload::F32(v(c).collect())]);
+        let run = set.get(0).unwrap().run(inputs).unwrap();
+        for (c, run) in run.runs.iter().enumerate() {
+            let want: Vec<f32> = v(c).map(|x| x * 0.5).collect();
+            assert_eq!(run.outputs[0].as_f32().unwrap(), &want[..], "card {c}");
+        }
     });
 }
 
@@ -1119,7 +1150,7 @@ fn qwen4_four_layers_build_as_two_stages_on_dummy_cards() {
     assert_eq!(slots.len(), chunks + 1);
     for (i, s) in slots.iter().enumerate() {
         assert_eq!(
-            s.replay.map(|r| r.is_some()),
+            [0, 1].map(|c| s.replay[c].is_some()),
             [i < chunks, i > 0],
             "slot {i}"
         );

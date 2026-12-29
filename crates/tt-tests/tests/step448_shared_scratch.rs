@@ -131,7 +131,7 @@ fn chain(s: &mut S<'_>, x: &DramTensor) -> DramTensor {
     t
 }
 
-fn free_total(s: &S<'_>) -> u64 {
+fn free_total(s: &mut S<'_>) -> u64 {
     s.dram_free_bytes_by_channel().unwrap().1
 }
 
@@ -298,7 +298,7 @@ fn hold_back_to_back(s: &mut S<'_>, traces: &mut [Traced]) -> bool {
     held
 }
 
-fn scratch(s: &S<'_>, traces: &[Traced]) -> Vec<(u64, u64)> {
+fn scratch(s: &mut S<'_>, traces: &[Traced]) -> Vec<(u64, u64)> {
     traces
         .iter()
         .map(|t| s.trace_scratch_bytes(t.id).unwrap())
@@ -611,6 +611,7 @@ fn an_op_refused_over_shared_scratch_leaves_nothing_there() {
 #[test]
 fn what_a_last_exchange_sends_is_kept_out_of_shared_scratch() {
     use tt_isa::eth::Ethernet;
+    use tt_kernels::mesh::Begin;
     use tt_kernels::{link::Link, mesh::Mesh};
     type M<'a> = Mesh<Transport<'a>>;
     let open_two = |f: &mut dyn FnMut(&mut M<'_>)| {
@@ -673,12 +674,14 @@ fn what_a_last_exchange_sends_is_kept_out_of_shared_scratch() {
         let mut traces = Vec::new();
         for shape in [SHAPES[1], SHAPES[0]] {
             let (x, w) = (put(m, 1, shape), put(m, 7, SMALL));
-            m.begin_trace_planning().unwrap();
+            assert!(m.begin_trace_as(&[0, 1], Begin::Planning).unwrap());
             let y = ops(m, &x, &w);
             let pass = m.end_trace().unwrap();
             free(m, y);
             m.release(pass).unwrap();
-            assert!(m.begin_trace_planned(key(shape)).unwrap());
+            assert!(m
+                .begin_trace_as(&[0, 1], Begin::Planned(key(shape)))
+                .unwrap());
             let y = ops(m, &x, &w);
             let t = m.end_trace().unwrap_or_else(|e| panic!("{e:?}"));
             traces.push((shape, x, w, y, t));

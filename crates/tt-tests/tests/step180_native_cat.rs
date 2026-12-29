@@ -164,6 +164,10 @@ fn cats_are_burn_flex_bit_for_bit_in_one_job() {
         check_cat(&d, &[[1, 1, 5, 64]; 9], 1, 12);
         check_cat(&d, &[[1, 9, 1, 32], [1, 9, 1, 32]], 3, 13);
         check_cat(&d, &[[1, 9, 40, 32], [1, 9, 40, 32]], 3, 14);
+        // Pieces that end on a tile's edge, whose tiles move whole, above a ragged last row; and
+        // the pieces after a ragged one, whose tiles do not.
+        check_cat(&d, &[[70, 64], [70, 32], [70, 40]], 1, 15);
+        check_cat(&d, &[[64, 32], [64, 33], [64, 64]], 1, 16);
     });
 }
 
@@ -359,6 +363,25 @@ fn half_precision_cats_keep_every_bit() {
                 assert_eq!(got.dtype, dtype);
                 assert_eq!(got.as_bytes(), want.as_bytes(), "{dtype:?} along {dim}");
             }
+            // Pieces that end on a tile's edge, whose tiles move whole, above a ragged last row.
+            let x = half(43, 2 * 35 * 96);
+            let pieces = [(0, [2, 35, 64]), (2 * 35 * 64, [2, 35, 32])];
+            fn joined<B: burn::tensor::backend::Backend>(
+                parts: Vec<TensorData>,
+                d: &B::Device,
+                dtype: DType,
+            ) -> TensorData {
+                let parts = parts.into_iter();
+                let parts = parts.map(|p| Tensor::<B, 3>::from_data(p, (d, dtype)));
+                Tensor::cat(parts.collect(), 2).into_data()
+            }
+            let parts: Vec<TensorData> = pieces
+                .iter()
+                .map(|&(at, s)| data(x[at..at + s.iter().product::<usize>()].to_vec(), s))
+                .collect();
+            let want = joined::<Flex>(parts.clone(), &FlexDevice, dtype);
+            let got = joined::<TtBackend>(parts, &d, dtype);
+            assert_eq!(got.as_bytes(), want.as_bytes(), "{dtype:?}, whole tiles");
         }
     });
 }

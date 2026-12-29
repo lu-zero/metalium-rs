@@ -3,7 +3,7 @@
 //! (crates/tt-models/src/glimmer/README.md).
 //!
 //! `cargo xtask bench --release --filter glimmer_reads_a_prompt_that_fills_its_caches`, on both cards.
-//! `TT_GEN_MAX_LEN` (262144) positions, `TT_GEN_SLOTS` (4). The filler is this repository's performance log.
+//! `TT_GEN_MAX_LEN` (262144) positions, `TT_GEN_SLOTS` (4), `TT_GEN_DRAFT` (8; 0: none) tokens a drafted round. The filler is this repository's performance log.
 
 #![cfg(feature = "silicon")]
 
@@ -76,15 +76,18 @@ fn glimmer_reads_a_prompt_that_fills_its_caches() {
         let m = Model::MuseGlimmer1_5;
         let config = EngineConfig {
             model: m,
-            cards: m.default_cards(),
+            layout: m.default_layout(),
             max_len: env("TT_GEN_MAX_LEN", m.default_max_len()),
             chunks: Some(vec![128, 960]),
             experts: tt_models::quant::Format::Bfp8,
+            quantized: None,
             slots: env("TT_GEN_SLOTS", m.default_slots()),
             policy: Default::default(),
             keep: None,
             keep_host: None,
-            guess: m.guesses(),
+            guess: std::env::var("TT_GEN_DRAFT").map_or(m.blocks().first().copied(), |v| {
+                Some(v.parse().unwrap()).filter(|&n| n > 0)
+            }),
         };
         let text = Text::open(&m.dir(), m.family()).unwrap();
         with_slots(&config, |g, ready| {
@@ -134,18 +137,20 @@ fn glimmer_reads_a_prompt_that_fills_its_caches() {
                 report(&key, "ms", "host", Stats::of(of));
             }
 
-            let t = Instant::now();
-            for slot in 0..g.slots() {
+            // The first copies what of the prompt is not in the host's memory yet too.
+            let commits = (0..g.slots()).map(|slot| {
+                let t = Instant::now();
                 g.commit(0, slot, prompt.len()).unwrap();
-            }
-            println!(
-                "COMMIT {:.1} ms a slot",
-                t.elapsed().as_secs_f64() * 1e3 / g.slots() as f64
-            );
+                format!("{:.1}", t.elapsed().as_secs_f64() * 1e3)
+            });
+            let commits: Vec<_> = commits.collect();
+            println!("COMMIT by slot, ms: {}", commits.join(" "));
             // Every slot goes on from the whole prompt, so a step reads four full caches.
             let mut reply = vec![first.unwrap()];
             let mut times = Vec::new();
-            while reply.len() < REPLY && !text.stops().contains(&(*reply.last().unwrap() as u32)) {
+            let ended = |r: &[i32]| r.iter().position(|&t| text.stops().contains(&(t as u32)));
+            // A pass may write several tokens, and past the last one it drafts.
+            while reply.len() + 16 < REPLY && ended(&reply).is_none() {
                 let at = prompt.len() + reply.len() - 1;
                 let mut draws = vec![Draws::new(0); g.slots()];
                 let mut picks: Vec<_> = draws
@@ -172,13 +177,16 @@ fn glimmer_reads_a_prompt_that_fills_its_caches() {
                 );
                 reply.extend(&next[0]);
             }
+            let passes = times.len();
             report(
                 &format!("{name}, decode step, every slot full"),
                 "ms",
                 "host",
                 Stats::of(times),
             );
-            let ids: Vec<u32> = reply.iter().map(|&t| t as u32).collect();
+            println!("WROTE {} tokens in {passes} passes", reply.len() - 1);
+            let end = ended(&reply).map_or(reply.len(), |i| i + 1);
+            let ids: Vec<u32> = reply[..end].iter().map(|&t| t as u32).collect();
             let answer = text.decode(&ids).unwrap();
             println!("ANSWER {answer:?}");
             for (at, _, word) in FACTS {

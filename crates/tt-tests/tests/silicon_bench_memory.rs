@@ -849,6 +849,66 @@ enum Mix {
     /// [`Mix::DecodeContiguous`]'s layout with its channel shifted, its share and entries its own
     /// ([`UnitStream`]): the per-unit read meter ([`decode_unit_read_rate`]).
     Unit(UnitStream),
+    /// A blocked product's reads of a weight laid by column ([`Block`]).
+    Block(Block),
+}
+
+/// A blocked product's reads of its weight, as `record::GATHER` issues them of a `B` laid by column
+/// (`docs/guide/storage-formats.md`): unit `u` reads `cols` columns from column `u * cols`, `k`
+/// tiles each, `kt` tiles of every column a chunk, in pieces of at most `piece` bytes, piece 0 of
+/// each column first.
+#[derive(Copy, Clone, Debug, PartialEq)]
+struct Block {
+    cols: u32,
+    kt: u32,
+    k: u32,
+    piece: u32,
+    /// Wait for a chunk's reads before the next chunk's, as a product's list does.
+    waits: bool,
+    /// Unit `u` starts at chunk `u % chunks`, so that no two neighbours read the same rows at once.
+    rotated: bool,
+}
+
+impl Block {
+    const SLOT: u32 = tt_isa::format::TileFormat::BFP8.slot_bytes() as u32;
+    /// Half of the ring its chunks land in, below the trace buffer.
+    const HALF: u32 = 0x5_0000;
+
+    fn reads(self, unit: usize, chans: &[u8]) -> Vec<Entry> {
+        let n = chans.len() as u32;
+        let chunks = self.k.div_ceil(self.kt);
+        let mut list = Vec::new();
+        for i in 0..chunks {
+            let c = match self.rotated {
+                true => (i + unit as u32) % chunks,
+                false => i,
+            };
+            let first = c * self.kt;
+            let bytes = self.kt.min(self.k - first) * Self::SLOT;
+            let half = L1 + (i % 2) * Self::HALF;
+            assert!(self.cols * self.kt * Self::SLOT <= Self::HALF, "the ring");
+            for p in 0..bytes.div_ceil(self.piece) {
+                for r in 0..self.cols {
+                    let (col, at) = (unit as u32 * self.cols + r, p * self.piece);
+                    let off = BASE
+                        + u64::from(col / n * self.k * Self::SLOT)
+                        + u64::from(first * Self::SLOT + at);
+                    list.push(entry(
+                        op::READ,
+                        chans[(col % n) as usize],
+                        (p * self.cols + r) % 3,
+                        off,
+                        half + r * self.kt * Self::SLOT + at,
+                        (bytes - at).min(self.piece),
+                    ));
+                }
+            }
+            if self.waits {
+                list.push([op::WAIT, 0, 0, 0, 0, 0, 0, 0]);
+            }
+        }
+        list
+    }
 }
 
 /// The subchannel (our port) tt-metal's `dram_views` give NoC #0 on each
@@ -1132,6 +1192,16 @@ fn agg_list(fleet: &Fleet, tile: usize, n: usize, mix: Mix, shape: Shape) -> Vec
             list.extend(s.reads(tile, &chans));
             return list;
         }
+        Mix::Block(b) => {
+            assert_eq!(
+                (b.cols * b.k, Block::SLOT),
+                (entries, len),
+                "the shape is the block's"
+            );
+            list.extend(b.reads(tile, &chans));
+            assert!(list.len() < dm::LIST_MAX as usize, "{} entries", list.len());
+            return list;
+        }
         _ => {}
     }
     for i in 0..entries {
@@ -1255,8 +1325,8 @@ fn submit_writes(d: &mut Dev<'_>, w: &Window, m: &mut DataMover<Noc0>, list: &[E
     m.enqueue(d, w, &packet).unwrap();
 }
 
-/// One run of `n` tiles' lists at once: per tile, its rate from barrier exit
-/// to list end; together, all bytes over the earliest exit to the latest end
+/// One run of `n` tiles' lists at once: per tile, its rate from the last tile's barrier entry
+/// to its list end; together, all bytes over that entry to the latest end
 /// on tile 0's clock (each tile's events less its offset); and the host's
 /// time from the last list submitted to the last seen done. Also how many of
 /// the tiles' requests waited for room under the in-flight cap.
@@ -1304,7 +1374,7 @@ fn agg_run(d: &mut Dev<'_>, f: &mut Fleet, n: usize, mix: Mix, shape: Shape) -> 
     }
     let host_us = h0.elapsed().as_secs_f64() * 1e6;
     let bytes = shape.bytes();
-    let mut rates = Vec::new();
+    let mut ends = Vec::new();
     let (mut first, mut last) = (i64::MAX, i64::MIN);
     let (mut last_release, mut first_end) = (i64::MIN, i64::MAX);
     // `AGG_TRACE=full`: every tile's read entries' ends on tile 0's clock, with their bytes.
@@ -1324,7 +1394,9 @@ fn agg_run(d: &mut Dev<'_>, f: &mut Fleet, n: usize, mix: Mix, shape: Shape) -> 
                     .map(|e| (e.cycles as i64 - f.offset[i], shape.len as u64)),
             );
         }
-        // The barrier is the list's first entry: its end is the release.
+        // The barrier is the list's first entry. Its end is this tile's arrival (split barriers,
+        // `dm::SPLIT_BARRIERS`: the wait is made before the first read) or its release: either
+        // way no tile reads before the last of them.
         let released = trace
             .iter()
             .find(|e| ev::split(e.token) == (ev::MOVER, ev::ENTRY_END))
@@ -1346,12 +1418,18 @@ fn agg_run(d: &mut Dev<'_>, f: &mut Fleet, n: usize, mix: Mix, shape: Shape) -> 
             .rfind(|e| ev::split(e.token) == (ev::MOVER, ev::LIST_END))
             .expect("no list end")
             .cycles;
-        rates.push(f.c.rate(bytes, (end - released) as f64));
+        ends.push(end as i64 - f.offset[i]);
         first = first.min(released as i64 - f.offset[i]);
         last = last.max(end as i64 - f.offset[i]);
         last_release = last_release.max(released as i64 - f.offset[i]);
         first_end = first_end.min(end as i64 - f.offset[i]);
     }
+    let release_spread = (last_release - first) as f64;
+    let first = last_release;
+    let rates = ends
+        .iter()
+        .map(|end| f.c.rate(bytes, (end - first) as f64))
+        .collect();
     let together = f.c.rate(bytes * n as f64, (last - first) as f64);
     let stalls = throttle(d, f) - stalls_before;
     // What the card read while every tile was reading, and in tenths of the run.
@@ -1379,7 +1457,7 @@ fn agg_run(d: &mut Dev<'_>, f: &mut Fleet, n: usize, mix: Mix, shape: Shape) -> 
         together,
         host_us,
         stalls,
-        release_spread: (last_release - first) as f64,
+        release_spread,
         end_spread: (last - first_end) as f64,
         all_running,
         tenths,
@@ -1389,12 +1467,12 @@ fn agg_run(d: &mut Dev<'_>, f: &mut Fleet, n: usize, mix: Mix, shape: Shape) -> 
 struct AggRun {
     /// Each tile's rate, bytes per second.
     rates: Vec<f64>,
-    /// All tiles' bytes over the earliest start to the latest end.
+    /// All tiles' bytes over the last barrier entry to the latest end.
     together: f64,
     host_us: f64,
     /// Requests, over every tile, that waited under the in-flight cap.
     stalls: u64,
-    /// Cycles from the first tile's barrier release to the last's, and from
+    /// Cycles from the first tile's barrier entry's end to the last's, and from
     /// the first tile's list end to the last's: how far "together" is from
     /// every tile moving at once.
     release_spread: f64,
@@ -2132,6 +2210,56 @@ fn gddr_readers_by_channel() {
                         &what,
                     );
                 }
+            }
+        }
+    });
+}
+
+/// What a blocked product's own reads run at with nothing else on the card ([`Block`]): `BLOCKS`
+/// (default Muse Glimmer's `gate|up`, `down` and head), each `units:cols:kt:k[:piece[:flags]]`, the
+/// piece in bytes (default 16,384, the mover's), the flags `n` (no wait between
+/// chunks) and `r` (each unit starts at a chunk of its own), at the in-flight caps `BLOCK_CAPS`
+/// (default `3,8`).
+#[test]
+#[ignore = "benchmark"]
+fn gddr_block_reads() {
+    on_card(|d| {
+        let mut f = fleet(d);
+        let card = f.c.gddr_card();
+        let var = |v: &str, default: &str| std::env::var(v).unwrap_or_else(|_| default.into());
+        for spec in var("BLOCKS", "90:7:32:208,52:4:64:208,96:33:8:104").split(',') {
+            let p: Vec<&str> = spec.trim().split(':').collect();
+            let num = |i: usize| p[i].parse::<u32>().unwrap();
+            let flags = p.get(5).copied().unwrap_or("");
+            let block = Block {
+                cols: num(1),
+                kt: num(2),
+                k: num(3),
+                piece: p.get(4).map_or(16384, |v| v.parse().unwrap()),
+                waits: !flags.contains('n'),
+                rotated: flags.contains('r'),
+            };
+            let shape = Shape {
+                entries: block.cols * block.k,
+                len: Block::SLOT,
+            };
+            for cap in var("BLOCK_CAPS", "3,8").split(',') {
+                let units = num(0) as usize;
+                for m in &f.movers[..units] {
+                    m.set_in_flight_cap(d, &f.w, cap.parse().unwrap()).unwrap();
+                }
+                let label = format!("block {spec} cap {cap}");
+                let runs = measure(
+                    d,
+                    &mut f,
+                    units,
+                    Mix::Block(block),
+                    shape,
+                    card.as_ref(),
+                    &label,
+                );
+                let gbs = Stats::of(runs.iter().map(|r| r.together / 1e9)).median;
+                println!("MEASURE block reads: {spec} cap {cap}: {gbs:.1} GB/s");
             }
         }
     });

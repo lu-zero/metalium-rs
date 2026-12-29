@@ -71,7 +71,8 @@ pub mod mode {
     /// `noc::issue_dram_on`: every initiator register per request, the
     /// interpreter's default read path, with the address stepped by arithmetic.
     pub const STEPPED: u32 = 0;
-    /// `noc::issue_read`: request initiator 1, writing only what changes (X6).
+    /// `noc::issue_read`: request initiator 1, writing only what changes (X6). No mover reads this
+    /// way: an entry's cost is software, not these registers (`docs/learnings/failed-approaches.md`).
     pub const FAST: u32 = 1;
     /// `noc::issue_dram_on` with each request loaded from [`super::TABLE`]: the
     /// thinnest possible interpreter, a replay of encoded requests.
