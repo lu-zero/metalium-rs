@@ -44,12 +44,12 @@ impl Bf16Tensor {
     #[doc(hidden)]
     pub fn read_from(
         r: &mut crate::codec::Reader,
-        of: &[tt_isa::dram::DramChannel],
+        of: &crate::lease::Restored,
     ) -> Option<Bf16Tensor> {
         Some(Bf16Tensor {
             rows: r.size()?,
             cols: r.size()?,
-            placement: Placement::read_from(r, of)?,
+            placement: of.placement(r)?,
         })
     }
 
@@ -354,13 +354,8 @@ pub(crate) fn repack_padded(
         cols,
         placement: alloc.alloc_slots(rows.div_ceil(32) * cols.div_ceil(32), TILE_SLOT)?,
     };
-    match repack_padded_into(input, sources, &output, padding) {
-        Ok((jobs, desc)) => Ok((output, jobs, desc)),
-        Err(error) => {
-            alloc.free(&output.placement);
-            Err(error)
-        }
-    }
+    let (jobs, desc) = repack_padded_into(input, sources, &output, padding)?;
+    Ok((output, jobs, desc))
 }
 
 /// Reuse a bounded staging allocation. Every output tile is initialized before
@@ -391,13 +386,8 @@ pub(crate) fn repack_many(
         placement: alloc.alloc_slots(rows.div_ceil(32) * cols.div_ceil(32), TILE_SLOT)?,
     };
     let mapping: Vec<_> = sources.iter().copied().map(Some).collect();
-    match repack_many_into(inputs, &mapping, &output, 0) {
-        Ok((jobs, desc)) => Ok((output, jobs, desc)),
-        Err(error) => {
-            alloc.free(&output.placement);
-            Err(error)
-        }
-    }
+    let (jobs, desc) = repack_many_into(inputs, &mapping, &output, 0)?;
+    Ok((output, jobs, desc))
 }
 
 pub(crate) fn zeros(
@@ -413,13 +403,8 @@ pub(crate) fn zeros(
         cols,
         placement: alloc.alloc_slots(rows.div_ceil(32) * cols.div_ceil(32), TILE_SLOT)?,
     };
-    match repack_many_into(&[], &vec![None; count], &output, 0) {
-        Ok((jobs, desc)) => Ok((output, jobs, desc)),
-        Err(error) => {
-            alloc.free(&output.placement);
-            Err(error)
-        }
-    }
+    let (jobs, desc) = repack_many_into(&[], &vec![None; count], &output, 0)?;
+    Ok((output, jobs, desc))
 }
 
 /// `src`'s bits copied into `dst`, an existing allocation of the same shape (whose identity a
@@ -495,7 +480,9 @@ fn repack_many_into(
 }
 
 /// The halfword repack of `output`'s `tiles` (a job each, in that order): element `i` (row-major
-/// over `output`) from `source(i)`, padding where `None`. The mapping is already checked.
+/// over `output`) from `source(i)`, padding where `None`. The mapping is already checked. An output
+/// tile that is one source tile ([`crate::tensor::whole_source_tile`]) is read and written, no
+/// halfword copied.
 /// Returns the jobs and what they touch: the inputs a source names, and `output`, which a tile
 /// of more than one batch reads back too.
 fn repack_tiles(
@@ -522,6 +509,20 @@ fn repack_tiles(
     let ct = cols.div_ceil(32);
     let mut jobs = Vec::new();
     for &tile in tiles {
+        let at = [tile / ct, tile % ct];
+        if let Some((i, [r, c])) = crate::tensor::whole_source_tile(source, [rows, cols], at) {
+            let from = inputs[i].slot(r * inputs[i].cols.div_ceil(32) + c);
+            used.insert(i);
+            jobs.push(vec![Step::Transfer {
+                what: "BF16 bit repack",
+                depth: 1,
+                batches: vec![TransferBatch {
+                    read: vec![transfer(from, true, dst, TILE_SLOT as u32)],
+                    write: vec![transfer(output.slot(tile), false, dst, 2048)],
+                }],
+            }]);
+            continue;
+        }
         let mut by_tile = std::collections::BTreeMap::<(usize, usize), Vec<(usize, usize)>>::new();
         for r in 0..32.min(rows - tile / ct * 32) {
             for c in 0..32.min(cols - tile % ct * 32) {

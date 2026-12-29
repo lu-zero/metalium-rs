@@ -49,7 +49,7 @@ fn config() -> Config {
 fn print_slots(what: &str, slots: &[SlotTime]) {
     let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
     for (i, s) in slots.iter().enumerate() {
-        let [a, b] = s.replay.map(|r| r.map_or(0.0, ms));
+        let [a, b] = [0, 1].map(|c| s.replay[c].map_or(0.0, ms));
         eprintln!(
             "{what}, slot {i}: card 0 {a:.2} ms, card 1 {b:.2} ms, slot {:.2} ms, overlap at least \
              {:.2} ms, difference {:.2} ms, hop {:.2} ms",
@@ -309,7 +309,7 @@ fn print_kinds(slots: &[SlotTime]) {
     let mut kinds: std::collections::BTreeMap<_, Vec<[f64; 9]>> = Default::default();
     let mut before = [false; 2];
     for s in slots {
-        let ran = s.replay.map(|r| r.is_some());
+        let ran = [0, 1].map(|c| s.replay[c].is_some());
         let kind = match ran {
             [true, true] => "both cards",
             [true, false] => "the first stage alone",
@@ -317,7 +317,7 @@ fn print_kinds(slots: &[SlotTime]) {
             _ => "guesses",
         };
         before = ran;
-        let [a, b] = s.replay.map(Option::unwrap_or_default);
+        let [a, b] = [0, 1].map(|c| s.replay[c].unwrap_or_default());
         let of = [
             s.host, s.write[0], a, s.read[0], s.write[1], b, s.read[1], s.wall, s.hop,
         ];

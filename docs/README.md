@@ -9,7 +9,7 @@
 | [`proposals/`](proposals/) | Unscheduled ideas | Deleted once built or rejected. |
 
 Each crate has its own README, listed in the [root README](../README.md#layout). Each model has one beside its source,
-listed in [tt-models](../crates/tt-models/README.md).
+listed in [tt-models](../crates/tt-models/README.md), and its profiles go in a `benchmarks/` folder there.
 
 ## Guides
 
@@ -61,15 +61,16 @@ listed in [tt-models](../crates/tt-models/README.md).
 | [0007](adr/0007-ngram-embedding-tables-stay-host-resident.md) | n-gram tables stay on the host's SSD |
 | [0008](adr/0008-the-performance-contract-is-held-to-the-base-model-not-to-bits.md) | the performance contract is held to the base model, not to bits |
 | [0009](adr/0009-sparse-attention-gathers-its-chosen-keys.md) | sparse attention gathers its chosen keys |
+| [0010](adr/0010-a-tensor-holds-its-gddr-until-its-last-handle-drops.md) | a tensor holds its GDDR until its last handle drops |
 
 ## Plans and proposals
 
 - [roadmap.md](plans/roadmap.md): all open work, by area.
-- [stabilize-and-startup.md](plans/stabilize-and-startup.md): Phase 0-1 — PR triage, the `#266` multicast hang, `profile` firmware headroom, and on-disk trace snapshots.
-- [configurable-multi-card.md](plans/configurable-multi-card.md): Phase 2 — ring-based N-card extension point, configurable 1- and 2-card layouts, and cross-model generalization.
-- [blackhole-native-ptq.md](plans/blackhole-native-ptq.md): Phase 3 — offline Blackhole-native BFP PTQ (SmoothQuant/AWQ absorption, BFP-block GPTQ, mixed-precision solver, pre-packed `.ttq`).
-- [serving-and-models.md](plans/serving-and-models.md): Phase 4 — paged KV cache, card-pool `tt-serve-switch`, active model polish, and `session.rs` cleanup.
+- [blackhole-native-ptq.md](plans/blackhole-native-ptq.md): BFP4 and BFP2 weights by offline quantization (`tt-quant`): what is left, and ideas not scheduled (a low-rank correction beside BFP2).
+- [serving-and-models.md](plans/serving-and-models.md): Phase 4 — paged KV cache, card-pool `tt-serve-switch`, and active model polish.
 - [prefill.md](plans/prefill.md): the active prefill target, an 8,192-token prompt in 3 s.
+- [glimmer-read-overlap.md](plans/glimmer-read-overlap.md): Muse Glimmer's weight reads under its other work, and how near its round is to the memory floor.
 - [training.md](plans/training.md): training parity with traced/fused inference, stateful optimizers, LLM `Autodiff` ops, and LoRA fine-tuning.
+- [code-quality.md](plans/code-quality.md): workspace-wide soundness fixes, lint ratchets, parallel god-file splits, trait consolidation, and test-binary consolidation.
 - [inkling-attention-tp.md](proposals/inkling-attention-tp.md): Inkling's attention split by head over two cards.
 - [x280-on-card-dispatch.md](proposals/x280-on-card-dispatch.md): dispatch from the card's own Linux-capable cores.

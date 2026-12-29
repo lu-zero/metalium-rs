@@ -6,7 +6,8 @@ use burn_tensor::{DType, Tensor, TensorPrimitive};
 use std::any::{Any, TypeId};
 use tt_kernels::tensor::Elem;
 
-use super::{device_result_shaped, plain_dram};
+use super::{bfp_compute_input, device_result_shaped, plain_dram};
+use crate::storage::StorageFormat;
 use crate::{TtBackend, TtTensor};
 
 /// A scale an RMSNorm multiplies by, `[32, cols]` F32 and every row the same (a tile row, as the
@@ -29,7 +30,8 @@ pub fn sum_norm_add_on<B: Backend>(device: &B::Device, cols: usize) -> bool {
 
 /// `y = x + rms_norm(a + b) scale` over streams `[n, t, cols]`, and with `then` (the next norm and
 /// the dtype its product reads, F32 or BF16) `rms_norm(y) scale`: the performance contract, not bit
-/// for bit the ops composed (`tt_kernels::sandwich`). The parts F32 or both BF16, `x` F32. `None`
+/// for bit the ops composed (`tt_kernels::sandwich`). The parts F32 or both BF16, `x` F32; two F32
+/// parts stored BFP8 ([`crate::matmul_stored`]) are read as they lie. `None`
 /// under the reference contract, where the device has no such op ([`sum_norm_add_on`]), or a shape
 /// or dtype is another.
 #[allow(clippy::type_complexity)]
@@ -159,10 +161,19 @@ fn native(
 ) -> Vec<TtTensor> {
     let _op = crate::report::enter("sum_norm_add", true);
     let device = inputs[0].device;
+    // The parts are read in one format, F32, BF16 or BFP8; the rest is F32's.
+    let format = inputs[0].storage_format();
+    let parts = matches!(format, StorageFormat::F32 | StorageFormat::Bfp8)
+        && inputs[1].storage_format() == format;
     let held: Vec<_> = inputs
         .into_iter()
         .enumerate()
         .map(|(i, x)| {
+            let x = if parts && i < 2 {
+                x
+            } else {
+                bfp_compute_input(x)
+            };
             let rows = if i < 3 { n * t } else { 32 };
             let flat = <TtBackend as burn_backend::ops::FloatTensorOps<TtBackend>>::float_reshape(
                 x,

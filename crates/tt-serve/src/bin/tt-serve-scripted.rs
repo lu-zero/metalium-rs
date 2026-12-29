@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use tt_serve::api::{router, serve, AppState};
 use tt_serve::engine;
+use tt_serve::log;
 use tt_serve::models::Model;
 use tt_serve::record::recorded;
 use tt_serve::scripted::{Pace, Player, Rule};
@@ -35,6 +36,7 @@ OPTIONS:
   --write <n>       reply tokens written a second (default 1000)
   --record <dir>    as tt-serve's
   --same-calls <n>  as tt-serve's
+  --log <what>      as tt-serve's
   --bind <addr>     the address to listen on (default 127.0.0.1:8000)
 ";
 
@@ -50,6 +52,7 @@ fn run() -> Result<(), String> {
     let mut bind: SocketAddr = ([127, 0, 0, 1], 8000).into();
     let mut limits = Limits::default();
     let mut load = 0.0;
+    let mut log = log::Filter::default();
     let mut args = with_file(std::env::args().skip(1).collect())?.into_iter();
     while let Some(a) = args.next() {
         if a == "--help" {
@@ -74,6 +77,7 @@ fn run() -> Result<(), String> {
             }
             "--read" => pace.read = speed()?,
             "--write" => pace.write = speed()?,
+            "--log" => log = v.parse().map_err(|e| format!("--log {e}"))?,
             "--bind" => bind = v.parse().map_err(|_| bad())?,
             _ => return Err(format!("unknown argument {a}\n\n{USAGE}")),
         }
@@ -81,6 +85,7 @@ fn run() -> Result<(), String> {
     let (Some(model), Some(script)) = (model, script) else {
         return Err(format!("--model and --script are required\n\n{USAGE}"));
     };
+    log::start(log);
     let written = std::fs::read(&script).map_err(|e| format!("{script}: {e}"))?;
     let rules: Vec<Rule> =
         serde_json::from_slice(&written).map_err(|e| format!("{script}: {e}"))?;

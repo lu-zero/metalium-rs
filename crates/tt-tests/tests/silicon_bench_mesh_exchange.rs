@@ -194,7 +194,7 @@ fn eager_exchange() {
 #[ignore = "benchmark"]
 fn traced_exchange_decomposed() {
     with_mesh(|mesh| {
-        for cols in [32usize, 512] {
+        for cols in [32usize, 128, 256, 512, 1024, 2048] {
             // The exchange's op alone: its three entries met at once, no
             // transfer, no E1 (`Mesh::null_exchange`), a chain in a trace.
             mesh.sync().unwrap();
@@ -285,7 +285,8 @@ fn traced_exchange_decomposed() {
             mesh.set_e1_trace(true).unwrap();
             mesh.replay(&trace).unwrap();
             mesh.sync().unwrap();
-            let rings = mesh.take_e1_traces().unwrap();
+            // A long chain's events outgrow a ring; the prefix it holds has every stage.
+            let (rings, _) = mesh.take_e1_trace_prefixes().unwrap();
             mesh.set_e1_trace(false).unwrap();
             e1_stages(&rings, cols);
             if let Some(dir) = &profiling {
@@ -372,6 +373,84 @@ fn traced_exchange_decomposed() {
     });
 }
 
+/// A prompt chunk's exchange: whole tensors, not one row. Each size's host time an exchange, its
+/// rate each way, and the stages of every transfer on the E1s' own counters (the first ones,
+/// as many as the trace ring holds). Both cards send at once, as a model's do.
+#[test]
+#[ignore = "benchmark"]
+fn large_exchange() {
+    with_mesh(|mesh| {
+        // F32 tiles of 4 KiB: 1.6, 6.4 and 12.8 MB (the bytes of BF16 `[960, 6656]`).
+        for (rows, cols) in [(128usize, 3328usize), (480, 3328), (960, 3328)] {
+            let bytes = rows * cols * 4;
+            let x: [Vec<f32>; 2] = [row(rows * cols, 7), row(rows * cols, 8)];
+            let mut bufs = Vec::new();
+            for c in 0..2 {
+                let s = mesh.card(c);
+                let p = s.upload(&x[c], rows, cols).unwrap();
+                let q = s.empty(rows, cols, Elem::F32).unwrap();
+                bufs.push([p, q]);
+            }
+            mesh.sync().unwrap();
+            // Two swaps, so each card ends with its own tensor.
+            mesh.begin_trace().unwrap();
+            for i in 0..2 {
+                let (from, to) = (i % 2, 1 - i % 2);
+                mesh.exchange_into(
+                    [&bufs[0][from], &bufs[1][from]],
+                    [&bufs[0][to], &bufs[1][to]],
+                )
+                .unwrap();
+            }
+            let trace = mesh.end_trace().unwrap();
+            mesh.sync().unwrap();
+            for _ in 0..WARMUPS {
+                mesh.replay(&trace).unwrap();
+                mesh.sync().unwrap();
+            }
+            let mut us = Vec::new();
+            for _ in 0..RUNS {
+                let t0 = Instant::now();
+                mesh.replay(&trace).unwrap();
+                mesh.sync().unwrap();
+                us.push(t0.elapsed().as_secs_f64() * 1e6 / 2.0);
+            }
+            let s = Stats::of(us);
+            println!(
+                "MEASURE large exchange F32 [{rows}, {cols}]: {:.2} GB/s each way",
+                bytes as f64 / s.median / 1e3
+            );
+            report(
+                &format!(
+                    "large exchange, traced, F32 [{rows}, {cols}] ({} KiB)",
+                    bytes / 1024
+                ),
+                "us",
+                "host",
+                s,
+            );
+            mesh.settle().unwrap();
+            mesh.set_e1_trace(true).unwrap();
+            mesh.replay(&trace).unwrap();
+            mesh.sync().unwrap();
+            let (rings, filled) = mesh.take_e1_trace_prefixes().unwrap();
+            mesh.set_e1_trace(false).unwrap();
+            println!("MEASURE large exchange [{rows}, {cols}]: rings filled {filled:?}");
+            e1_stages(&rings, rows * cols);
+            for c in 0..2 {
+                let got = mesh.card(c).download(&bufs[c][0]).unwrap();
+                assert!(
+                    got.iter()
+                        .zip(&x[c])
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "card {c}: two swaps did not return its own tensor"
+                );
+            }
+            mesh.release(trace).unwrap();
+        }
+    });
+}
+
 /// E1's counter rate on these cards (`silicon_bench_eth_hop`, runs
 /// `1795960778`: 1,349.8-1,350.0 MHz).
 const E1_MHZ: f64 = 1350.0;
@@ -382,7 +461,7 @@ const E1_MHZ: f64 = 1350.0;
 /// -> acknowledgement sent (its signal between), and the period between one
 /// exchange's pickup and the next's on each sender (the chain's critical path
 /// on the E1).
-fn e1_stages(rings: &[[Vec<tt_kernels::link::EthEvent>; 2]; 2], cols: usize) {
+fn e1_stages(rings: &[[Vec<tt_kernels::link::EthEvent>; 2]], cols: usize) {
     use tt_isa::eth::mover::event as ev;
     let at = |t: &[tt_kernels::link::EthEvent], e: u32, seq: u32| {
         t.iter()

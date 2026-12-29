@@ -20,15 +20,18 @@ use tt_device::Transport;
 use tt_isa::dram::DramRange;
 use tt_isa::format::TileFormat;
 
-use super::{Session, TensorError, HOST_SLOTS_TRIP, RESET_BUDGET};
+use super::host_dma::{advise_huge, HOST_SLOTS_TRIP};
+use super::host_io::copy_rows;
+use super::{Session, RESET_BUDGET};
 use crate::codec::{Reader, Writer};
+use crate::lease::Restored;
 use crate::scratch::Ranges;
-use crate::tensor::{self, DramTensor, FreeSnapshot, Placement};
-use crate::trace::{Composition, Trace, UnitTrace};
+use crate::tensor::{self, DramTensor, FreeSnapshot, Placement, Slots, TensorError, WeakTensor};
+use crate::trace::{Composition, KeptSection, SectionKey, Trace, UnitTrace};
 
 /// The format of what [`Session::take_snapshot`] gives: raise it whenever its bytes, or what they
 /// mean, change.
-pub const SNAPSHOT_VERSION: u32 = 3;
+pub const SNAPSHOT_VERSION: u32 = 5;
 
 /// What a build added to a session, as [`Session::put_snapshot`] takes it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -44,6 +47,7 @@ pub struct ReadSnapshot {
     ranges: Ranges,
     alloc: FreeSnapshot,
     narrow_next: usize,
+    of: Restored,
     tables: Tables,
     caches: Vec<crate::program_cache::ProgramCache>,
     traces: Vec<(u64, Trace)>,
@@ -63,12 +67,13 @@ const STORED: [TileFormat; 5] = [
     TileFormat::BFP2,
 ];
 
-/// The bytes of a tile's slot that hold its values. Its header and what follows them no upload writes and no
-/// unpacker reads: on a card they are whatever was there before.
+/// The bytes of a tile's slot that hold its values. The room for a header (an FP32 or BF16 tile's) and what
+/// follows the values no upload writes and no unpacker reads: on a card they are whatever was there before.
 fn values_in(slot: u64) -> std::ops::Range<usize> {
-    let of = STORED.iter().find(|f| f.slot_bytes() == slot);
-    let end = of.map_or(slot as usize, |f| f.tile_bytes());
-    tt_isa::dm::TILE_DATA as usize..end
+    match STORED.iter().find(|f| f.slot_bytes() == slot) {
+        Some(f) => f.data_offset() as usize..f.tile_bytes(),
+        None => tt_isa::dm::TILE_DATA as usize..slot as usize,
+    }
 }
 
 /// The programs of a snapshot, each once.
@@ -96,9 +101,9 @@ impl Programs {
 /// The session's own tensors and what it plans the next capture by: what a build changes beside the
 /// allocator, the caches and the traces.
 struct Tables {
-    twins: Vec<(Placement, DramTensor)>,
+    twins: Vec<(Slots, DramTensor)>,
     /// `constant_twins`, `stale_twins`, `volatile_twins`.
-    sources: [Vec<(DramTensor, DramTensor)>; 3],
+    sources: [Vec<(WeakTensor, DramTensor)>; 3],
     zero_rows: Vec<(usize, tensor::Elem, DramTensor)>,
     attention_constants: Vec<(tensor::Elem, [DramTensor; 2])>,
     softmax_masks: Vec<([usize; 2], DramTensor)>,
@@ -107,12 +112,16 @@ struct Tables {
 }
 
 impl Tables {
-    fn read(r: &mut Reader, of: &[tt_isa::dram::DramChannel]) -> Option<Tables> {
+    fn read(r: &mut Reader, of: &Restored) -> Option<Tables> {
         let pair =
-            |r: &mut Reader| Some((DramTensor::read_from(r, of)?, DramTensor::read_from(r, of)?));
+            |r: &mut Reader| Some((WeakTensor::read_from(r, of)?, DramTensor::read_from(r, of)?));
         Some(Tables {
-            twins: r
-                .all(|r| Some((Placement::read_from(r, of)?, DramTensor::read_from(r, of)?)))?,
+            twins: r.all(|r| {
+                Some((
+                    Slots::read_from(r, of.channels())?,
+                    DramTensor::read_from(r, of)?,
+                ))
+            })?,
             sources: [r.all(pair)?, r.all(pair)?, r.all(pair)?],
             zero_rows: r.all(|r| {
                 let (n, t) = (r.size()?, DramTensor::read_from(r, of)?);
@@ -218,6 +227,8 @@ impl<T: Transport> Session<T> {
         // Scratch is written by each replay before it is read.
         let scratch = Ranges::of(self.traces.values().flat_map(|t| t.scratch.iter()));
         let contents = was.minus(&free).minus(&scratch);
+        // The other card's beside it, and both once more where a pair's are joined into one file's.
+        crate::trace_snapshot::memory_for(3 * contents.bytes()).map_err(refused)?;
 
         let mut programs = Programs::default();
         let mut body = Writer::default();
@@ -267,13 +278,37 @@ impl<T: Transport> Session<T> {
         held: &[&Placement],
         state: &[u8],
         contents: &[u8],
-    ) -> Result<(), TensorError> {
-        let read = self.read_snapshot(start, held, state, contents.len(), &[])?;
-        self.put_read(read, contents)
+    ) -> Result<Restored, TensorError> {
+        let of = self.restoring(held)?;
+        let read = self.read_snapshot(start, held, state, contents.len(), &[], &of)?;
+        self.put_read(read, contents)?;
+        Ok(of)
+    }
+
+    /// The owners of the tensors of a snapshot about to be read: those of `held`, its caller's, and of
+    /// the session's own, for the allocations it finds here, and new ones for the rest.
+    pub fn restoring(&mut self, held: &[&Placement]) -> Result<Restored, TensorError> {
+        let twins = [
+            &self.constant_twins,
+            &self.stale_twins,
+            &self.volatile_twins,
+        ];
+        let twins: Vec<DramTensor> = (self.twins.iter().map(|(_, t)| t))
+            .chain(twins.into_iter().flatten().map(|(_, t)| t))
+            .cloned()
+            .collect();
+        let d = self.dram_state()?;
+        let zeros = d.zero_rows.iter().map(|(_, _, t)| t);
+        let masks = d.softmax_masks.iter().map(|(_, t)| t);
+        let constants = d.attention_constants.iter().flat_map(|(_, t)| t);
+        let own = zeros.chain(masks).chain(constants).chain(&twins);
+        let all = own.map(|t| &t.placement).chain(held.iter().copied());
+        Ok(Restored::new(d.alloc.channels(), all))
     }
 
     /// The first half of [`Session::put_snapshot`], which changes nothing of the session: `state` read, its
-    /// `bytes` of contents, every trace that exchanges with the other card one of `meshed`.
+    /// `bytes` of contents, every trace that exchanges with the other card one of `meshed`, its tensors
+    /// held as `of` holds them ([`Session::restoring`]), the caller's own read before.
     pub fn read_snapshot(
         &mut self,
         start: &[u8],
@@ -281,6 +316,7 @@ impl<T: Transport> Session<T> {
         state: &[u8],
         bytes: usize,
         meshed: &[crate::trace::TraceId],
+        of: &Restored,
     ) -> Result<ReadSnapshot, TensorError> {
         if self.snapshot_state(held)? != start {
             return Err(refused(
@@ -291,8 +327,6 @@ impl<T: Transport> Session<T> {
         for u in 0..self.units.len() {
             self.ensure_unit(u)?;
         }
-        let channels = self.dram_state()?.alloc.channels().to_vec();
-        let of = &channels[..];
         let free = self.dram_state()?.alloc.snapshot().ranges();
         let r = &mut Reader(state);
         let whole = || refused("a snapshot that is not whole, or another card's");
@@ -307,7 +341,7 @@ impl<T: Transport> Session<T> {
         if ranges.minus(&free).bytes() > 0 || ranges.bytes() != bytes as u64 {
             return Err(whole());
         }
-        let (alloc, narrow_next) = read_alloc(r, of).ok_or_else(whole)?;
+        let (alloc, narrow_next) = read_alloc(r, of.channels()).ok_or_else(whole)?;
         if r.text() != Some(&self.snapshot_settings()) {
             return Err(whole());
         }
@@ -335,6 +369,7 @@ impl<T: Transport> Session<T> {
             ranges,
             alloc,
             narrow_next,
+            of: of.clone(),
             tables,
             caches,
             traces: traces.into_iter().map(|(id, _, t)| (id, t)).collect(),
@@ -347,6 +382,7 @@ impl<T: Transport> Session<T> {
             ranges,
             alloc,
             narrow_next,
+            of,
             tables,
             caches,
             traces,
@@ -363,7 +399,7 @@ impl<T: Transport> Session<T> {
             unit.programs = cache;
         }
         let d = self.dram_state()?;
-        d.alloc.set_state(alloc, narrow_next);
+        d.alloc.set_state(alloc, narrow_next, &of);
         d.zero_rows = tables.zero_rows;
         d.attention_constants = tables.attention_constants;
         d.softmax_masks = tables.softmax_masks;
@@ -435,7 +471,6 @@ impl<T: Transport> Session<T> {
             self.barrier_release,
             self.split_barriers,
             self.barrier_prune,
-            self.follow_runs,
             self.streamed_k,
             self.weight_prefetch,
             self.stream_prefetch,
@@ -443,7 +478,6 @@ impl<T: Transport> Session<T> {
             self.column_weights,
             self.even_deal,
             self.read_ahead_early,
-            self.idle_ahead_early,
             self.capture_reuse,
             self.scratch_sharing,
             self.mover_restore,
@@ -594,7 +628,7 @@ impl<T: Transport> Session<T> {
     /// memory.
     fn slot_bytes_to_host(&mut self, slots: &[DramRange]) -> Result<Vec<u8>, TensorError> {
         let mut out = vec![0u8; slots.iter().map(|s| s.len() as usize).sum()];
-        super::advise_huge(&out);
+        advise_huge(&out);
         if self.staging().is_none() {
             let Session { dev, dram, .. } = self;
             let d = dram.as_mut().expect("asked for above");
@@ -613,13 +647,11 @@ impl<T: Transport> Session<T> {
             let base = self.staging().expect("checked above").noc_address() + start as u64;
             let units = self.spread_for(trip.len());
             let jobs = tensor::host_slot_jobs(trip, false, base, units);
-            let desc = crate::graph::OpDesc::placed("snapshot to host", [], []);
+            let desc = crate::graph::OpDesc::new("snapshot to host", [], []).reading_ranges(trip);
             self.submit_dma(jobs, desc, units)?;
             let into = &mut out[at..at + bytes];
             let host = self.staging().expect("checked above");
-            host.with_bytes(&mut |b| {
-                super::copy_rows(&b[start..start + bytes], bytes / 64, 64, into, 64)
-            });
+            host.with_bytes(&mut |b| copy_rows(&b[start..start + bytes], bytes / 64, 64, into, 64));
             at += bytes;
         }
         Ok(out)
@@ -646,13 +678,13 @@ impl<T: Transport> Session<T> {
             let host = self.staging().expect("checked above");
             host.with_bytes(&mut |b| {
                 let to = &mut b[start..start + bytes];
-                super::copy_rows(&from[at..at + bytes], bytes / 64, 64, to, 64)
+                copy_rows(&from[at..at + bytes], bytes / 64, 64, to, 64)
             });
             let base = host.noc_address() + start as u64;
             let units = self.spread_for(trip.len());
             let jobs = tensor::host_slot_jobs(trip, true, base, units);
             self.staging_busy = true;
-            let desc = crate::graph::OpDesc::placed("snapshot from host", [], []);
+            let desc = crate::graph::OpDesc::new("snapshot from host", [], []).writing_ranges(trip);
             self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
             at += bytes;
         }
@@ -688,6 +720,12 @@ fn write_unit(t: &UnitTrace, generation: u64, w: &mut Writer, programs: &mut Pro
     };
     w.all(&t.stream, |w, p| p.write_to(w));
     w.all(&t.calls, |w, c| c.iter().for_each(|&x| w.u64(x.into())));
+    w.all(&t.kept_sections, |w, s| {
+        let ([a, b], n) = (s.key.hashes, s.key.entries);
+        let words = [a, b, n.into(), s.channel.into(), s.at];
+        words.iter().for_each(|&x| w.u64(x));
+    });
+    w.all(&t.borrowed, |w, p| p.write_to(w));
     w.u64(t.generations.into());
     // A hold from before the cache was last cleared is of nothing.
     let held = t.held_programs.iter().filter(|h| h.0 == generation);
@@ -695,6 +733,9 @@ fn write_unit(t: &UnitTrace, generation: u64, w: &mut Writer, programs: &mut Pro
     w.all(&held, |w, &at| w.u64(at));
     w.all(&t.program_store, |w, p| p.write_to(w));
     entries(w, &t.restore_reads);
+    w.all(&t.restore_calls, |w, c| {
+        c.iter().for_each(|&x| w.u64(x.into()))
+    });
     for list in [&t.programs, &t.stream_programs] {
         w.all(list, |w, (at, words, hash)| {
             w.u64(*at);
@@ -721,7 +762,7 @@ fn write_unit(t: &UnitTrace, generation: u64, w: &mut Writer, programs: &mut Pro
 
 fn read_unit(
     r: &mut Reader,
-    of: &[tt_isa::dram::DramChannel],
+    of: &Restored,
     known: &[(Arc<[u32]>, u64)],
     generation: u64,
 ) -> Option<UnitTrace> {
@@ -734,11 +775,23 @@ fn read_unit(
         Some((at, words, hash))
     };
     Some(UnitTrace {
-        stream: r.all(|r| Placement::read_from(r, of))?,
+        stream: r.all(|r| Slots::read_from(r, of.channels()))?,
         calls: r.all(three)?,
+        kept_sections: r.all(|r| {
+            let key = SectionKey {
+                hashes: [r.u64()?, r.u64()?],
+                entries: r.u32()?,
+            };
+            Some(KeptSection {
+                key,
+                channel: r.u32()?,
+                at: r.u64()?,
+            })
+        })?,
+        borrowed: r.all(|r| Slots::read_from(r, of.channels()))?,
         generations: r.u32()?,
         held_programs: r.all(|r| Some((generation, r.u64()?)))?,
-        program_store: r.all(|r| Placement::read_from(r, of))?,
+        program_store: r.all(|r| Slots::read_from(r, of.channels()))?,
         restore_reads: r.all(|r| {
             let mut e = [0u32; 8];
             for x in &mut e {
@@ -746,6 +799,7 @@ fn read_unit(
             }
             Some(e)
         })?,
+        restore_calls: r.all(three)?,
         programs: r.all(named)?,
         stream_programs: r.all(named)?,
         stream_copies: r.all(Reader::u32)?,
@@ -775,7 +829,7 @@ fn read_unit(
 /// with the other card.
 fn read_trace(
     r: &mut Reader,
-    of: &[tt_isa::dram::DramChannel],
+    of: &Restored,
     known: &[(Arc<[u32]>, u64)],
     generations: &[u64],
     epoch: u64,
@@ -783,8 +837,8 @@ fn read_trace(
     let id = r.u64()?;
     let with_peer = r.flag()?;
     let barriers = r.u32()?;
-    let free_at_end = FreeSnapshot::read_from(r, of)?;
-    let freed = r.all(|r| Placement::read_from(r, of))?;
+    let free_at_end = FreeSnapshot::read_from(r, of.channels())?;
+    let freed = r.all(|r| Slots::read_from(r, of.channels()))?;
     let ranges = |r: &mut Reader| r.all(|r| Some((r.size()?, r.u64()?, r.u64()?)));
     let (scratch, exchanged) = (ranges(r)?, ranges(r)?);
     if r.size()? != generations.len() {

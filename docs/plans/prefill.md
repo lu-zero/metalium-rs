@@ -117,6 +117,10 @@ are the critical path. A sender here does nothing else.
   pull.
 - Bits do not change.
 
+At one tile row (a decoding step) this was built and lost: a free hand-out of `A` is worth 3% there
+([failed-approaches.md](../learnings/failed-approaches.md), "A one-row product's `A` read once by idle units"). A chunk
+of 128-256 rows has not been tried.
+
 **Bound first,** with a probe on DeltaNet's input projection at 256 rows: receivers with `A` already in L1, and
 senders alone. Continue only if the product would get at least 25% faster. Then a ttsim gate against the unshared
 product, with one strip swapped as the negative control; then silicon; then a candidate in the measured choice, not a

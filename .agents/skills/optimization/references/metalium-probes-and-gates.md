@@ -120,7 +120,7 @@ Layer-specific required gates:
     ```
 
   - Run `cargo xtask fw-size`.
-  - If `mover.rs` changed: `cargo test -p tt-tests --test step172_encoded_reads --test step173_mover_differential`.
+  - If `mover.rs` or `mover/` changed: `cargo test -p tt-tests --test step172_encoded_reads --test step173_mover_differential`.
   - Silicon profile parity: `cargo xtask silicon --release --profile --device 0 --filter silicon_profile_mode`.
 - **Arithmetic, routing, or execution-order changes:**
   - Training regression on card 0: `cargo xtask silicon --release --device 0 --filter step12_mnist`
@@ -131,7 +131,7 @@ Layer-specific required gates:
     each changed function (or its name grepped there): `cargo test -p tt-tests --test <gate>`.
   - New behaviour gets a ttsim gate before it reaches silicon: bit for bit against an independent oracle (the host's
     layout, or the path it replaces), with a negative control (a `#[doc(hidden)]` probe) the gate is shown to catch.
-  - If `mover.rs` changed: step172/step173 (above). Barrier, graph-join or scheduler changes: the workload's own
+  - If `mover.rs` or `mover/` changed: step172/step173 (above). Barrier, graph-join or scheduler changes: the workload's own
     silicon gate on card 0 as well, before any timing.
 - **Burn op/routing changes (`crates/burn-tt`):**
   - `cargo xtask conformance --release` (must match `crates/burn-tt-conformance/expected-failures.toml`).

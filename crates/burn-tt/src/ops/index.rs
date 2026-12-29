@@ -55,8 +55,14 @@
 //! Nothing goes through `f32`. The intermediate is bounded by
 //! [`INT_MATMUL_BUDGET`] elements; above it the op fails naming the shapes.
 
+use super::block_cache::{cast, float, is};
 use super::*;
 use burn_backend::tensor::IndexingUpdateOp;
+use burn_backend::Backend;
+use burn_tensor::{Int, Tensor, TensorPrimitive};
+use tt_kernels::index::Repeats;
+
+use crate::TtBackend;
 
 /// The most elements `int_matmul` materializes: the broadcast product
 /// `batch * M * K * N` (each operand copy and the product are that large, in
@@ -75,7 +81,68 @@ pub fn float_scatter_nd(
     values: TtTensor,
     reduction: IndexingUpdateOp,
 ) -> TtTensor {
-    scatter_nd(data, indices, values, reduction, "float_scatter_nd")
+    let last = Repeats::LastWins;
+    scatter_nd(data, indices, values, reduction, last, "float_scatter_nd")
+}
+
+/// `table` with `values`' row `i` at its row `rows[i]` (`[n, 1]`), each row named once: bit for bit
+/// `table.scatter_nd(rows, values, Assign)`, on any backend.
+///
+/// That op promises that the last of two equal indices wins, which past 32 of them keeps every
+/// batch of a tile column on one unit of the card. A cache's write names no row twice, and says so
+/// here: its batches are dealt over the units. A row that is named twice all the same holds data of
+/// any of its values (`tt_kernels::index::Repeats::Unordered`); every other row is exact.
+pub fn write_rows<B: Backend, const D: usize>(
+    table: Tensor<B, D>,
+    rows: &Tensor<B, 2, Int>,
+    values: Tensor<B, D>,
+) -> Tensor<B, D> {
+    #[cfg(feature = "fusion")]
+    if is::<B, crate::Tt>() {
+        let (shape, dtype) = (table.shape(), table.dtype());
+        let t = cast::<_, Tensor<crate::Tt, D>>(table).expect("Tt");
+        let v = cast::<_, Tensor<crate::Tt, D>>(values).expect("Tt");
+        let r = cast::<_, Tensor<crate::Tt, 2, Int>>(rows.clone()).expect("Tt");
+        let out = crate::fusion::custom::register(
+            "burn-tt:write_rows",
+            vec![
+                float(t).expect("a float table"),
+                float(v).expect("float values"),
+                r.into_primitive(),
+            ],
+            &[(shape, dtype)],
+            std::sync::Arc::new(move |desc, h| {
+                let ([t, v, r], [out]) = desc.as_fixed::<3, 1>();
+                let t = h.get_float_tensor::<TtBackend>(t);
+                let v = h.get_float_tensor::<TtBackend>(v);
+                let r = h.get_int_tensor::<TtBackend>(r);
+                h.register_float_tensor::<TtBackend>(&out.id, write_rows_tt(t, r, v));
+            }),
+        );
+        let out = TensorPrimitive::Float(out.into_iter().next().expect("one output"));
+        return cast(Tensor::<crate::Tt, D>::from_primitive(out)).expect("Tt");
+    }
+    if is::<B, TtBackend>() {
+        let t = cast::<_, Tensor<TtBackend, D>>(table).expect("TtBackend");
+        let v = cast::<_, Tensor<TtBackend, D>>(values).expect("TtBackend");
+        let r = cast::<_, Tensor<TtBackend, 2, Int>>(rows.clone()).expect("TtBackend");
+        let y = write_rows_tt(
+            float(t).expect("a float table"),
+            r.into_primitive(),
+            float(v).expect("float values"),
+        );
+        let y = Tensor::<TtBackend, D>::from_primitive(TensorPrimitive::Float(y));
+        return cast(y).expect("TtBackend");
+    }
+    table.scatter_nd(rows.clone(), values, IndexingUpdateOp::Assign)
+}
+
+fn write_rows_tt(table: TtTensor, rows: TtTensor, values: TtTensor) -> TtTensor {
+    let _op = crate::report::enter("cache/write_rows", true);
+    let (assign, once) = (IndexingUpdateOp::Assign, Repeats::Unordered);
+    let y = scatter_nd(table, rows, values, assign, once, "write_rows");
+    crate::report::made(true);
+    y
 }
 
 /// The cross product of two tensors along `dim`, which has size 3 in both.
@@ -93,7 +160,8 @@ pub fn int_scatter_nd(
     values: TtTensor,
     reduction: IndexingUpdateOp,
 ) -> TtTensor {
-    scatter_nd(data, indices, values, reduction, "int_scatter_nd")
+    let last = Repeats::LastWins;
+    scatter_nd(data, indices, values, reduction, last, "int_scatter_nd")
 }
 
 /// Integer matrix product, exact modulo 2^32.
@@ -243,6 +311,7 @@ fn scatter_nd(
     indices: TtTensor,
     values: TtTensor,
     reduction: IndexingUpdateOp,
+    repeats: Repeats,
     name: &str,
 ) -> TtTensor {
     let variant = format!(", reduction={reduction:?}");
@@ -290,7 +359,7 @@ fn scatter_nd(
     }
     let rows = matrix(&values, vec![nd.n, nd.rest]);
     if reduction == IndexingUpdateOp::Assign {
-        if let Some(updated) = scatter_rows_native(&data, &indices, &table, &rows, &nd) {
+        if let Some(updated) = scatter_rows_native(&data, &indices, &table, &rows, &nd, repeats) {
             return matrix(&updated, data.shape().to_vec());
         }
     }
@@ -303,6 +372,7 @@ fn scatter_nd(
             indices,
             crate::ops::float_compute_input(values),
             reduction,
+            repeats,
             name,
         );
         return crate::ops::cast_native(wide, DType::BF16);
@@ -435,6 +505,7 @@ fn scatter_rows_native(
     table: &TtTensor,
     rows: &TtTensor,
     nd: &Nd,
+    repeats: Repeats,
 ) -> Option<TtTensor> {
     let device = data.device;
     let (index, column) = if nd.k == 1 {
@@ -500,8 +571,9 @@ fn scatter_rows_native(
         && t.buffer.parent.is_none()
         && crate::server::donated_since(t.buffer.id).is_some()
     {
+        let [table, at] = [t.buffer.id, i.buffer.id];
         let generation =
-            crate::server::scatter_rows_into(device, t.buffer.id, i.buffer.id, values, column)
+            crate::server::scatter_rows_into(device, table, at, values, column, repeats)
                 .unwrap_or_else(|e| crate::unsupported::fail("scatter_nd", e));
         return Some(TtTensor::on_device(
             crate::tensor::DramRef::of(t.buffer.clone(), false, generation),

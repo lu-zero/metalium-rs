@@ -72,7 +72,7 @@ makes deterministic inputs. The others are host models and helpers that a few ga
   is refused under a single card's lock.
 - **Model workloads never run on ttsim.** Mark them
   `#[cfg_attr(not(feature = "silicon"), ignore = "model workload, silicon tier: ...")]` and give them a `SMOKE` entry
-  in `xtask/src/silicon.rs`, which is then their only routine run.
+  in `xtask/src/silicon/smoke.rs`, which is then their only routine run.
 - **When the simulator and silicon differ,** record it in
   [ttsim-divergence.md](../../docs/learnings/ttsim-divergence.md).
 

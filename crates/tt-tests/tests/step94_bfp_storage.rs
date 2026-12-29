@@ -411,8 +411,9 @@ fn special_groups_and_physical_mutants_follow_measured_conversion() {
         let input = s.upload(&values, 32, 32).unwrap();
         for format in [BfpFormat::Bfp8, BfpFormat::Bfp4, BfpFormat::Bfp2] {
             let packed = s.bfp_from_f32(&input, format).unwrap();
-            let mut original = s.download_bfp_raw(&packed).unwrap().remove(0);
-            original.resize(format.slot_bytes() as usize, 0);
+            let original = s.download_bfp_raw(&packed).unwrap().remove(0);
+            let header = format.tile_image().header_bytes();
+            assert_eq!(original.len() - header, format.slot_bytes() as usize);
             let window = s
                 .device()
                 .alloc_window(tt_device::tlb::WindowKind::FourGib)
@@ -422,7 +423,7 @@ fn special_groups_and_physical_mutants_follow_measured_conversion() {
                 .iter_mut()
                 .for_each(|e| *e = e.wrapping_add(1));
             s.device()
-                .dram_write(&window, packed.slot(0), &wrong)
+                .dram_write(&window, packed.slot(0), &wrong[header..])
                 .unwrap();
             assert_ne!(
                 s.download_bfp(&packed).unwrap(),
@@ -449,7 +450,7 @@ fn special_groups_and_physical_mutants_follow_measured_conversion() {
                 }
             }
             s.device()
-                .dram_write(&window, packed.slot(0), &wrong)
+                .dram_write(&window, packed.slot(0), &wrong[header..])
                 .unwrap();
             assert_ne!(
                 s.download_bfp(&packed).unwrap(),
@@ -720,5 +721,58 @@ fn conversion_sweeps_significand_ties_clamping_and_exponent_boundaries() {
             }
             s.free(input).unwrap();
         }
+    });
+}
+
+/// A trace reads what `burn_tt::overwrite` puts in its weight's buffer, bit for bit as a product of a
+/// tensor made with those values, and the first values again once they are put back.
+#[test]
+fn a_trace_reads_the_weight_written_over_its_own() {
+    use burn::tensor::{Tensor, TensorData, TensorPrimitive};
+    use burn_tt::storage::{from_source, Rows, StorageFormat};
+    use burn_tt::{InputPayload, OutputPayload, TracedInference, TtBackend, TtTensor};
+    let native = |t: &Tensor<TtBackend, 2>| -> TtTensor {
+        match t.clone().into_primitive() {
+            TensorPrimitive::Float(t) => t,
+            _ => unreachable!("a float tensor"),
+        }
+    };
+    tt_tests::burn_device::with_device(Default::default(), |d| {
+        let values = |seed: usize, n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| ((i * seed + 7) % 31) as f32 / 16.0 - 0.9)
+                .collect()
+        };
+        let weight = |seed: usize, format| {
+            let rows = Rows::new(values(seed, 64 * 96), [64, 96]);
+            from_source::<TtBackend>(std::sync::Arc::new(rows), format, &d)
+        };
+        let x =
+            Tensor::<TtBackend, 2>::from_data(TensorData::new(values(5, 32 * 64), [32, 64]), &d);
+        native(&x).ensure_resident();
+        let held = weight(11, StorageFormat::Bfp8);
+        let product = |w: &Tensor<TtBackend, 2>| x.clone().matmul(w.clone());
+        let fresh = |w: &Tensor<TtBackend, 2>| product(w).into_data().to_vec::<f32>().unwrap();
+        let (first, second) = (fresh(&held), fresh(&weight(13, StorageFormat::Bfp8)));
+        assert_ne!(first, second);
+        let (trace, _) =
+            TracedInference::capture(&[&native(&x)], || vec![native(&product(&held))]).unwrap();
+        let run = || match &trace
+            .run(vec![InputPayload::F32(values(5, 32 * 64))])
+            .unwrap()[..]
+        {
+            [OutputPayload::F32(y)] => y.clone(),
+            _ => panic!("one F32 output"),
+        };
+        assert_eq!(run(), first);
+        for (seed, want) in [(13, &second), (11, &first)] {
+            burn_tt::overwrite(&native(&held), &native(&weight(seed, StorageFormat::Bfp8)))
+                .unwrap();
+            assert_eq!(&run(), want, "{seed}");
+        }
+        // Another format's slots are not the trace's.
+        let other = native(&weight(13, StorageFormat::Bfp4));
+        assert!(burn_tt::overwrite(&native(&held), &other).is_err());
+        assert_eq!(run(), first);
     });
 }

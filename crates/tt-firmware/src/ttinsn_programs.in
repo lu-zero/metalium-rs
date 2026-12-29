@@ -980,7 +980,7 @@ static GELU_TAIL: [u32; 4] = [0x88000000, 0x88000000, 0x7274e080, 0x37000004];
 static GELU_K16_HEAD: [u32; 4] = [0xb2000000, 0xa6810005, 0xa5000004, 0x8a00300a];
 static GELU_K16_TAIL: [u32; 4] = [0x7274e080, 0x37000004, 0xa2ff8800, 0xa4000010];
 
-pub static OPCODES: [u32; 8] = [0x01cf0f1e, 0x01f903c2, 0x7fff076f, 0xffff01df, 0x03ffffff, 0x01ff00ff, 0x00000000, 0x00000000];
+pub static OPCODES: [u32; 8] = [0x01cf0f3e, 0x01f903c2, 0x7fff076f, 0xffff01df, 0x03ffffff, 0x01ff00ff, 0x00000000, 0x00000000];
 
 pub static PROGRAMS: [Program; 4] = [
     Program { name: "nop1", code_len: 1, loops: 0, head: &NOP1_HEAD, tail: &NOP1_TAIL, run: ttinsn_nop1 },

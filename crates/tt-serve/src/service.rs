@@ -13,6 +13,12 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use serde_json::json;
 
+use crate::log::Why;
+
+/// The exit status of a server that ended before it opened a card: an option, a file or the address was
+/// wrong, and the cards are as they were. After any other failure they may need a reset.
+pub const NOT_STARTED: i32 = 2;
+
 /// The command line that a configuration file stands for: `name = value` is `--name value`, a list's
 /// values with commas between them.
 pub fn arguments(toml: &str) -> Result<Vec<String>, String> {
@@ -75,26 +81,31 @@ pub fn guarded(routes: Router, key: String) -> Router {
         let bearer = text(AUTHORIZATION.as_str()).and_then(|v| v.split_once(' '));
         let bearer = bearer.filter(|(kind, _)| kind.eq_ignore_ascii_case("bearer"));
         let given = [bearer.map(|(_, k)| k.trim()), text("x-api-key")];
+        let any = given.iter().flatten().any(|k| !k.is_empty());
         let known = |k: &str| same(k.as_bytes(), key.as_bytes());
         let let_in = r.uri().path() == "/health" || given.into_iter().flatten().any(known);
         async move {
             match let_in {
                 true => next.run(r).await,
-                false => refused(),
+                false => refused(any),
             }
         }
     }))
 }
 
-/// In a shape that is OpenAI's and Anthropic's both.
-fn refused() -> Response {
+/// In a shape that is OpenAI's and Anthropic's both; the log says whether a key was `given`.
+fn refused(given: bool) -> Response {
     let body = json!({"type": "error", "error": {
         "type": "authentication_error",
         "message": "this server asks for its API key",
         "param": null,
         "code": "invalid_api_key",
     }});
-    (StatusCode::UNAUTHORIZED, Json(body)).into_response()
+    let why = match given {
+        true => "its key is not this server's (--api-key-file)",
+        false => "it gave no key, as `Authorization: Bearer` or `x-api-key`",
+    };
+    Why(why.into()).of((StatusCode::UNAUTHORIZED, Json(body)).into_response())
 }
 
 /// What a server on `cards` with the checkpoint in `weights` lacks to start at `bind`, as far as it can be
@@ -111,10 +122,24 @@ pub fn missing(weights: &Path, cards: &[u16], bind: SocketAddr) -> Vec<String> {
             ));
         }
     }
+    out.extend(in_use(cards));
     if let Err(e) = TcpListener::bind(bind) {
         out.push(format!("{bind} cannot be listened on: {e}"));
     }
     out
+}
+
+/// Those of `cards` that another process holds, each in a sentence. Asked before any is opened: a server
+/// that opened one and failed has the cards reset after it ([`NOT_STARTED`]), and these are another's.
+pub fn in_use(cards: &[u16]) -> Vec<String> {
+    let held = |c: &&u16| {
+        // What cannot be opened or asked is told by the load, by name.
+        let lock = tt_kmd::Kmd::open(**c).and_then(|card| card.lock_card());
+        matches!(lock, Ok(false))
+    };
+    let held = cards.iter().filter(held);
+    held.map(|c| format!("card {c} is in use by another process"))
+        .collect()
 }
 
 /// What of a checkpoint's weights is not in `dir`: files are named `..-00001-of-00012.safetensors`.
@@ -176,7 +201,15 @@ mod tests {
                 r = r.header(k, v);
             }
             let r = app.clone().oneshot(r.body(Body::empty()).unwrap()).await;
-            assert_eq!(r.unwrap().status(), want, "{path} {header:?}");
+            let r = r.unwrap();
+            assert_eq!(r.status(), want, "{path} {header:?}");
+            // The log tells a client with another key from one with none.
+            let why = r
+                .extensions()
+                .get::<Why>()
+                .map(|w| w.0.contains("not this server's"));
+            let key = header.is_some_and(|(_, v)| v.ends_with("s3cre"));
+            assert_eq!(why, (want == 401).then_some(key), "{path} {header:?}");
         }
     }
 

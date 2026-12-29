@@ -130,7 +130,7 @@ pub fn eltwise_spread(
         out,
     )?;
     let op = Eltwise { kind, ..op };
-    if crate::sfpu::integer::operation(kind).is_some_and(|(op, _)| op == 15 || op == 16) {
+    if crate::sfpu::integer::divides(kind) {
         return Err(TensorError::Shape(
             "integer division reads whole tensors, not blocks".into(),
         ));
@@ -139,7 +139,7 @@ pub fn eltwise_spread(
     else {
         return Ok(None);
     };
-    if formats.bf16_in && crate::sfpu::kernel::widened_rows(operands).is_none() {
+    if formats.input.packed() && crate::sfpu::kernel::widened_rows(operands).is_none() {
         return Err(TensorError::Shape(format!(
             "element-wise {kind:#x} on BF16 operands with {bcast:?}: no BF16 form (widen them)"
         )));
@@ -363,11 +363,11 @@ pub fn cast(a: BlockOperand<'_>, to: tensor::Elem) -> Result<TileOp> {
     let from = a.tensor.elem;
     let formats = match (from, to) {
         (tensor::Elem::BF16, tensor::Elem::F32) => Formats {
-            bf16_in: true,
+            input: crate::sfpu::kernel::Input::Bf16,
             out: Out::Fp32,
         },
         (tensor::Elem::F32, tensor::Elem::BF16) => Formats {
-            bf16_in: false,
+            input: crate::sfpu::kernel::Input::Fp32,
             out: Out::Bf16,
         },
         _ => {

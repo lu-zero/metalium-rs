@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use tokio::sync::mpsc::UnboundedReceiver;
+use tracing::{info, warn, Span};
 
 use crate::engine::{Event, Finish};
 use crate::stuck::Circle;
@@ -90,8 +91,8 @@ impl Watch {
         if over || c.told() {
             lock(&self.counts).circles += 1;
             let ends = if over { ": refused" } else { "" };
-            eprintln!(
-                "tt-serve: an agent has made the same call {} times with the same result: {}{ends}",
+            warn!(
+                "an agent has made the same call {} times with the same result: {}{ends}",
                 c.times, c.calls
             );
         }
@@ -120,6 +121,7 @@ impl Watch {
             first: None,
             ended: None,
             echo: Echo::default(),
+            span: Span::current(),
         })
     }
 
@@ -220,6 +222,8 @@ pub struct Running {
     /// How it ended, once it has.
     ended: Option<&'static str>,
     echo: Echo,
+    /// The request's own, for the lines said of it later.
+    span: Span,
 }
 
 impl Running {
@@ -261,7 +265,7 @@ impl Running {
             }
             Some(Event::Failed(ref why)) => {
                 // The client is told too, but a server's log must say it by itself.
-                eprintln!("tt-serve: a request failed: {why}");
+                warn!(parent: &self.span, "the reply failed: {why}");
                 self.ended = Some("failed");
             }
             None => self.ended = Some("failed"),
@@ -285,8 +289,9 @@ impl Drop for Running {
         let Some(first) = self.first else {
             c.waiting -= 1;
             drop(c);
-            eprintln!(
-                "tt-serve: {how}: {} tokens in, none out, {total:.1} s",
+            info!(
+                parent: &self.span,
+                "{how}: {} tokens in, none out, {total:.1} s",
                 self.prompt
             );
             return;
@@ -296,8 +301,9 @@ impl Drop for Running {
         c.reply_secs += writing;
         drop(c);
         let ms = 1e3 * writing / self.reply.saturating_sub(1).max(1) as f64;
-        eprintln!(
-            "tt-serve: {how}: {} tokens in ({} of them kept from before), {} out; the first after {:.1} s, then {ms:.1} ms each",
+        info!(
+            parent: &self.span,
+            "{how}: {} tokens in ({} of them kept from before), {} out; the first after {:.1} s, then {ms:.1} ms each",
             self.prompt,
             self.cached(),
             self.reply,

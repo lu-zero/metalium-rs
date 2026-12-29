@@ -129,6 +129,8 @@ fn pack_block_formats() {
                 &[0xa5; 64],
                 "writes beyond physical image"
             );
+            // A block-float slot has no room for a header: these are another tile's.
+            assert_eq!(&bytes[..16], &[0xa5; 16], "writes before the exponents");
             assert_ne!(
                 &bytes[16..image.total_bytes()],
                 &sentinel[16..image.total_bytes()],

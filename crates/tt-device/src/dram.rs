@@ -57,8 +57,9 @@ impl<T: Transport> Device<T> {
     /// channel with one retarget.
     ///
     /// Returns once the bytes are visible through every endpoint a mover reads
-    /// through, not merely posted: the last word is read back through each
-    /// endpoint NoC #0 owns, as UMD's DRAM barrier touches every port. The
+    /// through, not merely posted: the dword holding the last byte is read back
+    /// through each endpoint NoC #0 owns, as UMD's DRAM barrier touches every
+    /// port, however few bytes were written. The
     /// movers read only through those (`tt_isa::dram::DramChannel::port_for`,
     /// records rotate the port), and a read through one port is no fence for
     /// writes taken by another. The host is on NoC #0 and never touches NoC
@@ -75,8 +76,9 @@ impl<T: Transport> Device<T> {
             .expect("CMFW's endpoint is NoC #0's");
         // GDDR is memory by construction: the bulk path.
         self.write_memory(window, at, range.offset(), data)?;
-        if data.len() >= 4 {
-            let last = range.offset() + data.len() as u64 - 4;
+        if !data.is_empty() {
+            // Inside the channel, whose size is whole dwords.
+            let last = (range.offset() + range.len() - 1) & !3;
             let mut word = [0u8; 4];
             for port in 0..tt_isa::dram::PORTS {
                 if let Some(via) = range.channel().endpoint(Niu::Noc0, port) {

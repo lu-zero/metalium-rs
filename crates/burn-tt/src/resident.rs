@@ -61,6 +61,18 @@ fn stored_bytes(rows: usize, width: usize) -> u64 {
     (rows.div_ceil(32) * 32 * width.div_ceil(32) * 32 * 4) as u64
 }
 
+/// Refuse a set of `bytes` over half of the `free` GDDR. By its text: [`TtError::OutOfMemory`] is
+/// a tensor's slots that one channel had no room for, and here there may well be room.
+fn within_half(bytes: u64, free: u64) -> Result<(), TtError> {
+    if bytes > free / 2 {
+        return Err(TtError::Device(format!(
+            "a resident set of {bytes} bytes is over half of the {free} bytes of GDDR free on its \
+             device"
+        )));
+    }
+    Ok(())
+}
+
 impl ResidentSet {
     /// Upload `columns` (each with the same leading dimension `N`; F32 or I32) to `device`,
     /// refused before anything moves if they would take more than `max_bytes` as stored, or
@@ -105,13 +117,7 @@ impl ResidentSet {
         }
         // Where the engine can tell: at most half of what is free.
         if let Ok((_, free)) = crate::trace::gddr_free_bytes(*device) {
-            if bytes > free / 2 {
-                return Err(TtError::OutOfMemory {
-                    slots: bytes,
-                    free,
-                    largest: free,
-                });
-            }
+            within_half(bytes, free)?;
         }
         let columns = columns
             .into_iter()
@@ -188,5 +194,19 @@ impl ResidentSet {
                 Column::Int(t) => Column::Int(t.clone().select(0, indices.clone())),
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The refusal gives bytes as bytes.
+    #[test]
+    fn a_set_over_half_of_the_free_gddr_is_refused_in_bytes() {
+        assert!(within_half(500, 1000).is_ok());
+        let e = within_half(501, 1000).unwrap_err().to_string();
+        assert!(e.contains("501 bytes") && e.contains("1000 bytes"), "{e}");
+        assert!(!e.contains("slots"), "{e}");
     }
 }

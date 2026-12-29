@@ -23,3 +23,6 @@ miniz_oxide = "0.8"
 
 [build-dependencies]
 miniz_oxide = "0.8"
+
+[lints]
+workspace = true

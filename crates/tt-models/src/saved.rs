@@ -246,10 +246,28 @@ impl Host {
     ) {
         let chunk = self.store.chunk();
         let save = self.store.save(&tokens[..tokens.len() / chunk * chunk], at);
-        if let Err(e) = self.copy_out(&save, states, mark) {
+        self.copied(&save, states, mark);
+    }
+
+    fn copied<'a>(
+        &mut self,
+        save: &Save,
+        states: &[&[TtTensor]],
+        mark: impl Fn(usize, usize) -> Result<Vec<&'a TtTensor>, GenerateError>,
+    ) {
+        if let Err(e) = self.copy_out(save, states, mark) {
             self.store.clear();
             eprintln!("earlier prompts are no longer kept in the host's memory: {e}");
         }
+    }
+
+    /// Copy the whole chunks of `tokens` not there yet, which every cache of `states` holds, of a sequence that
+    /// is still being read ([`PrefixStore::begin`]): [`Self::save`] then has only the rest to copy. A copy that
+    /// fails is as there.
+    pub(crate) fn begin(&mut self, tokens: &[i32], states: &[&[TtTensor]]) {
+        let chunk = self.store.chunk();
+        let save = self.store.begin(&tokens[..tokens.len() / chunk * chunk]);
+        self.copied(&save, states, |_, _| Ok(Vec::new()));
     }
 
     fn copy_out<'a>(

@@ -544,6 +544,8 @@ pub const PC_BUF_HAZARD_END: u64 = PC_BUF_BASE + 0xFFFF;
 ///
 /// Bits 0, 1 and 7 are the unpacker, and `SoftReset.md` requires them to move
 /// together. Bits at or above 24 have no effect.
+///
+/// For *clearing* only: see [`BACKEND_PULSE_MASK`] for what may be set.
 pub const BACKEND_RESET_MASK: u32 = {
     let mut mask = 0u32;
     let mut bit = 0;
@@ -556,6 +558,16 @@ pub const BACKEND_RESET_MASK: u32 = {
     }
     mask
 };
+
+/// The bits of [`BACKEND_RESET_MASK`] software may set: all but bit 10, the Matrix and Vector
+/// Units' (and all of `SrcA` and `SrcB`). Setting that one is undefined on Blackhole
+/// (`SoftReset.md`, "Matrix Unit (FPU) soft reset"): asserted as a Matrix Unit
+/// instruction starts it can leave that instruction's thread waiting for good, a pulse can leave
+/// the unit dropping its writes to some columns of `Dst` until the next chip reset, and with the
+/// unit idle and its clock gated it may do nothing at all. `SrcA`'s and `SrcB`'s data are bits 19
+/// to 22's and 16's too; what else bit 10 reset, a program sets
+/// (`tt_kernels::datapath::vector_unit_reset`).
+pub const BACKEND_PULSE_MASK: u32 = BACKEND_RESET_MASK & !(1 << 10);
 
 // The Manual TTSync registers must sit inside the load-adjacency hazard range,
 // since that range is what callers use to decide whether a load is affected.
@@ -753,6 +765,8 @@ mod tests {
         // It must cover the unit that matters most here: bit 10, the Matrix Unit
         // and Vector Unit.
         assert_ne!(BACKEND_RESET_MASK & (1 << 10), 0);
+        // Which may be cleared, never set; every other bit is pulsed.
+        assert_eq!(BACKEND_RESET_MASK ^ BACKEND_PULSE_MASK, 1 << 10);
         // The three unpacker bits move together (SoftReset.md).
         assert_eq!(BACKEND_RESET_MASK & 0b1000_0011, 0b1000_0011);
         // Nothing above bit 23, which has no effect.

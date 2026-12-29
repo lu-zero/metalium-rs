@@ -841,6 +841,19 @@ fn ops_with_a_named_result_are_their_compositions_bit_for_bit() {
                 f32_bits(composed),
                 "matmul_as, {rows} rows"
             );
+            // The same product held in BFP8: the F32 one's values as the host's packer rounds them.
+            let stored = burn_tt::matmul_stored(&h, &w, burn_tt::storage::BfpFormat::Bfp8);
+            let stored = stored.unwrap();
+            assert_eq!(stored.storage_format(), StorageFormat::Bfp8);
+            let wide = burn_tt::matmul_as(&h, &w, DType::F32).unwrap();
+            let wide = wide.into_data().to_vec::<f32>().unwrap();
+            let want = tt_tests::bfp8::round_trip(&wide, rows, n);
+            assert_ne!(want, wide, "BFP8 rounds");
+            assert_eq!(
+                f32_bits(stored),
+                want.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "matmul_stored, {rows} rows"
+            );
             if count {
                 let a = measured(&mut || {
                     burn_tt::matmul_as(&h, &w, DType::F32).unwrap().into_data();

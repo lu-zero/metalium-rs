@@ -65,6 +65,18 @@ impl TtTensor {
         }
     }
 
+    /// The logical F32 tensor of `shape` the card's buffer `id`, `dims` in `format`, holds.
+    pub(crate) fn held_as(
+        id: crate::BufferId,
+        dims: [usize; 2],
+        format: StorageFormat,
+        shape: burn_backend::Shape,
+        device: crate::TtDevice,
+    ) -> Self {
+        let dram = Self::stored_ref(id, dims, format, device);
+        Self::on_device(dram, shape, DType::F32, device)
+    }
+
     pub fn storage_format(&self) -> StorageFormat {
         self.physical_storage()
     }

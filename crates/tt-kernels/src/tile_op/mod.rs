@@ -535,7 +535,8 @@ impl TileOp {
                 Ok(Work { out, jobs, desc })
             }
             Err(e) => {
-                alloc.free(&out.placement);
+                drop(out);
+                alloc.reclaim();
                 Err(e)
             }
         }
@@ -612,7 +613,7 @@ impl TileOp {
             }
         }
         // The streams are as deep as the session will make them: two where a job's kernels are
-        // staged in halves (`session::streaming_segments`).
+        // staged in halves (`session::segments::streaming_segments`).
         debug_assert!(
             jobs.iter().flatten().all(|step| match step {
                 crate::tensor::Step::Kernel { half, .. } => half.is_some() == (depth == 2),

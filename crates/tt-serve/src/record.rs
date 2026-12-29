@@ -67,7 +67,7 @@ impl Drop for Writing {
             open.open(&self.file)?.write_all(&json)
         });
         if let Err(e) = written {
-            eprintln!("tt-serve: not recorded: {}: {e}", self.file.display());
+            tracing::warn!("not recorded: {}: {e}", self.file.display());
         }
     }
 }

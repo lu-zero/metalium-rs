@@ -16,8 +16,8 @@ lists the silent differences.
 
 - **A model workload** is marked `#[cfg_attr(not(feature = "silicon"), ignore = "model workload, silicon tier:
   ...")]`. It compiles on ttsim and shows as ignored. The `silicon` feature removes the attribute.
-- **It must match a `SMOKE` filter** in `xtask/src/silicon.rs`: that is its only routine run. One that needs more than
-  the default 120 s needs a `LONG` entry too.
+- **It must match a `SMOKE` filter** in `xtask/src/silicon/smoke.rs`: that is its only routine run. One that needs more than
+  the default 120 s needs a `LONG` entry (`xtask/src/silicon/long.rs`) too.
 - **Pretrained models** need `cargo xtask fetch-weights`.
 - **An exploratory probe** is a plain `#[ignore]`. The silicon runner selects it only with `--include-ignored`.
 - **A single layer or op that tests a mechanism may stay on ttsim**, whatever its shape: `step17_resident`,
@@ -39,8 +39,8 @@ TT_BLESS=1 cargo xtask silicon --release --device 0 \
 
 | Where | What |
 |---|---|
-| `prek` on commit | Formatting, clippy (workspace, silicon feature, firmware), generators' `--check`, the no-Flex check |
-| CI, every pull request | The same, the ship and boundary checks, the firmware's instruction gate, unit and doc tests without `tt-tests`, and five simulator binaries: `step1_harness`, `step4_tensix`, `step8_eltwise`, `step172_encoded_reads`, `step173_mover_differential` |
+| `prek` on commit | By the files changed: formatting, clippy (workspace, silicon feature, firmware in both builds, conformance suite), firmware image sizes, generators' `--check`, the ship and no-Flex checks |
+| CI, every pull request | All of that whatever changed, the firmware's instruction gate, unit and doc tests without `tt-tests`, and five simulator binaries: `step1_harness`, `step4_tensix`, `step8_eltwise`, `step172_encoded_reads`, `step173_mover_differential` |
 | CI on `main`, nightly and on request | All of `cargo test -p tt-tests` |
 
 CI has no card. Silicon gates are run by hand, for the layers a change touches.

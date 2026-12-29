@@ -4,8 +4,8 @@ How one GDDR op runs on a Tensix tile, fresh or traced. This is the only GDDR co
 `Session::enable_dram(b, nc)` takes both movers' images, and compute that cannot be laid out this way is refused by
 name; there is no fallback.
 
-Read this before changing `crates/tt-firmware/src/{mover,dataflow,corpus}.rs`, `crates/tt-isa/src/{dm,dataflow}.rs`,
-or how `crates/tt-kernels/src/{session,dm}.rs` build lists. What traces add for a user is in [traced
+Read this before changing `crates/tt-firmware/src/{mover,dataflow,corpus}.rs` (with `mover/` and `corpus/`), `crates/tt-isa/src/{dm,dataflow}.rs`, `crates/tt-isa/src/dm/`,
+or how `crates/tt-kernels/src/{session/segments,session/linking,dm}.rs` build lists. What traces add for a user is in [traced
 execution](../guide/traced-execution.md).
 
 ## Who does what
@@ -90,8 +90,12 @@ with `PAIR_CALL`.
 
 ## Failure
 
-- Every wait fences, reads the abort word on each poll, and runs the full peer check (role panics, mover errors) on
-  the first poll and every 64th. A new software wait must do the same, or one failed core hangs the tile.
+- Every wait looks for its result first. A result that is there proves enough of the core that raised it. Without it,
+  each poll fences and reads the abort word, and every 64th runs the full peer check (role panics, mover errors). A new
+  software wait must do the same, or one failed core hangs the tile.
+- **Starting a kernel is a wait that nothing cancels.** A role whose peers have refused stays in the coprocessor, and only a
+  board reset frees the tile. So a role validates every batch of its run, runs the peer check once, and only then starts
+  the first kernel. Before each later one it reads the abort word where it meets the other roles (`dataflow::Turns::meet`).
 - A failing B aborts the region and waits, bounded (about 60 ms), for NC to stop before it reports: NC reads its
   entries out of B's ring. The host then resets the tile. Storage is reused only after execution has stopped.
 - **A refusal on one unit of several** leaves the others waiting at the barrier. So a drain whose queue has stood

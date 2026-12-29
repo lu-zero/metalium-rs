@@ -250,6 +250,31 @@ fn narrowing_matches_the_ieee_definition() {
     });
 }
 
+/// On several units, a tile's second stage (the halfwords' compaction) reads what its first wrote.
+/// As a job of its own it ran on another unit and read the staged tile before it was written: every
+/// F16 result was zeros on the card, while each gate above, on one unit, passed. ttsim runs the
+/// units in turn, so there the session's own check of an op's reads finds it, in a debug build.
+#[test]
+fn narrowing_on_several_units_reads_what_it_staged() {
+    tt_tests::backend::with_session(TileChoice::Count(4), |s| {
+        s.set_spread(tt_kernels::session::Spread::All);
+        for (rows, cols) in [(2, 2), (61, 67), (33, 257)] {
+            // Other values each time: a staged tile that still held these would hide the fault.
+            for round in 0..3 {
+                let bits = &f32_corpus(rows * cols + 64 * round)[64 * round..];
+                let values: Vec<f32> = bits.iter().map(|&b| f32::from_bits(b)).collect();
+                let t = s.upload(&values, rows, cols).unwrap();
+                let narrow = s.fp16_from_f32(&t).unwrap();
+                let got = s.download_fp16(&narrow).unwrap();
+                let want: Vec<u16> = bits.iter().map(|&x| oracle_to_f16(x)).collect();
+                assert_eq!(got, want, "[{rows}, {cols}], round {round}");
+                s.free_fp16(narrow).unwrap();
+                s.free(t).unwrap();
+            }
+        }
+    });
+}
+
 // ---------------------------------------------------------------- native conversions
 
 /// The coprocessor's FP32-to-FP16 packer conversion, as a model with each

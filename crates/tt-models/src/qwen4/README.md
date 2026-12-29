@@ -30,10 +30,15 @@ number.
 | File | What |
 |---|---|
 | [`mod.rs`](mod.rs) | `Qwen4Config`, `QWEN4_35B_A3B`, `QWEN4_TOY`, file names |
-| [`model.rs`](model.rs) | The layers, eager and fixed-shape passes, stages, loading, `storage_plan` |
+| [`model.rs`](model.rs) | `Qwen4`, its layers' parameters, `storage_plan`, `BLOCKS_FROM` |
+| [`model/loader.rs`](model/loader.rs) | Loading, whole or a stage; the dense experts |
+| [`model/eager.rs`](model/eager.rs) | The eager pass, the routed experts of either form |
+| [`model/cache.rs`](model/cache.rs), [`model/fixed.rs`](model/fixed.rs) | `Qwen4Cache`; the fixed-shape pass over it |
+| [`model/decoder.rs`](model/decoder.rs) | What the traced runners call: `FixedShapeDecoder` and, for stages, `StagedDecoder` |
 | [`qsa.rs`](qsa.rs), [`../chosen_keys.rs`](../chosen_keys.rs) | The indexer's scores; reading chosen keys ([how it works](../../../../docs/guide/attention.md#sparse-attention-over-chosen-keys)) |
 | [`hyper.rs`](hyper.rs) | Hyper-connections and the grouped norm |
-| [`ple.rs`](ple.rs) | The hash, the table on the host, the embedding layer |
+| [`ple.rs`](ple.rs) | The embedding layer |
+| [`ple/hash.rs`](ple/hash.rs), [`ple/table.rs`](ple/table.rs), [`ple/keep_awake.rs`](ple/keep_awake.rs) | The hash; the table on the host; what keeps its drive awake |
 | [`mtp.rs`](mtp.rs) | The guessing layer |
 | [`experts.rs`](experts.rs), [`../moe.rs`](../moe.rs) | Experts one by one on the host; dense matrices with routed products on the card ([mixture of experts](../../../../docs/guide/mixture-of-experts.md)) |
 | [`../pipeline.rs`](../pipeline.rs) | `TracedPipeline`: two stages, slots, rounds |
@@ -143,7 +148,8 @@ Run whole-model gates alone: the host has to hold up to 20 GB for the oracle bes
 attention, as in the whole model.
 
 **Performance:** 38.1 ms a greedy token with guessing, two cards, performance contract
-([scoreboard](../../../../docs/learnings/performance-scoreboard.md)).
+([scoreboard](../../../../docs/learnings/performance-scoreboard.md)). [benchmarks/](benchmarks/README.md) has where a
+round's time goes, by part of the model and by op, and the profile itself.
 
 ## Limits
 

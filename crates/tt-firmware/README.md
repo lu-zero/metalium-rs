@@ -17,8 +17,9 @@ What the cores do together is described in [architecture.md](../../docs/guide/ar
 | `role_t0`, `role_t1`, `role_t2` | T0, T1, T2 | `link_role_t<n>.x` | Unpack, math and pack: push the Tensix words they are pointed at, with block repeats and run-time arguments |
 | `eth_e1` | E1 of an Ethernet tile | `link_e1.x` | Moves data between cards (`tt_isa::eth::mover`) |
 
-`dm_b` and `dm_nc` are one source, `src/mover.rs`, compiled twice. `tt_isa::dm::Mover::permits` says which entries each
-may run; the other direction is compiled out, and an entry of it is refused by the host and again by the tile.
+`dm_b` and `dm_nc` are one source, `src/mover.rs` and the files of `src/mover/` it includes, compiled twice.
+`tt_isa::dm::Mover::permits` says which entries each may run; the other direction is compiled out, and an entry of it is
+refused by the host and again by the tile.
 
 The role images sit in slots of `tt_isa::l1::roles::SLOT` bytes and are reached through reset-PC overrides, which leaves
 the rest of the image area to B, whose entry point is hardwired to L1 address 0. `build.rs` generates `link_b.x` and
@@ -36,8 +37,10 @@ gate loads it. No session loads any of these.
 
 | Module | Contents |
 |---|---|
-| `lib.rs` | Entry, stack, `.bss`; status, heartbeat and panic words; NIU access (`noc`), configuration (`cfg`), pushes (`tensix`) |
-| `corpus` | The body shared by every program runner |
+| `lib.rs` | Entry, stack, `.bss`; status, heartbeat and panic words |
+| `noc`, `cfg`, `tensix` | NIU access, configuration, pushes |
+| `cell` | `LocalCell`, a global of one core |
+| `corpus` | The body shared by every program runner: guarded runs (`corpus/guarded.rs`), headers and arguments (`program.rs`), the push loop (`pusher.rs`), a profile image's sums (`totals.rs`) |
 | `dataflow` | Streamed role programs: waiting for credits, granting them |
 | `fused` | Calls the `.ttinsn` code the host wrote, after invalidating the core's instruction cache once a run |
 | `ttinsn` | `.ttinsn` emission at run time, for the experiment image |
@@ -50,7 +53,7 @@ cargo clippy --manifest-path crates/tt-firmware/Cargo.toml \
   --target riscv32im-unknown-none-elf --bins --lib -- -D warnings
 ```
 
-Lint a change with `--features profile` as well. A change to `mover.rs` also runs
+Lint a change with `--features profile` as well. A change to `mover.rs` or `mover/` also runs
 `cargo test -p tt-tests --test step172_encoded_reads --test step173_mover_differential`.
 
 | Feature | What it adds |

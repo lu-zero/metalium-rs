@@ -8,13 +8,10 @@
 //!   BFP4 and BFP2 (`DramTensor::from_bfp`, `docs/guide/storage-formats.md`), each checked
 //!   against the values its storage decodes to: at one-row decode shapes (`TT_PAIR_SHAPES=1,...`) a
 //!   product is bound by its weight's bytes, which these hold in ~0.28 / 0.15 / 0.09 of FP32's.
-//! - **No drain** (`matmul::probe_no_drain`, its own test, so its own process): each pair's step
-//!   without waiting for both unpackers to finish before the next bases are written. The products
-//!   may be wrong; only the time is measured.
 //! - **The unpackers' speed** (`matmul::probe_throttle`, a test each): `Throttle_mode` x2 or x4 for
 //!   unpacker 0 (`B`) and unpacker 1 (`A`), where Wormhole's page says x1 fetches 16 bytes a cycle.
 //!
-//! Every product but the no-drain ones is checked against exact integer arithmetic on the host (the
+//! Every product is checked against exact integer arithmetic on the host (the
 //! operands are small integers: every product and sum is exact in FP32 and in TF32 and BF16).
 //!
 //! Each variant: `TT_PAIR_SHAPES` (`m,k,n;...`, default two of the 1.7B's prefill products at 1,024
@@ -80,8 +77,8 @@ fn replay_us(
     (times[times.len() / 2], out)
 }
 
-fn run(no_drain: bool, throttle: [u32; 2]) {
-    run_orders(no_drain, throttle, &[None]);
+fn run(throttle: [u32; 2]) {
+    run_orders(throttle, &[None]);
 }
 
 /// The gathers a probe leaves out: `A`'s (`tensor::probe_skip_a_reads`) or every one
@@ -97,12 +94,7 @@ static SKIP: std::sync::Mutex<Skip> = std::sync::Mutex::new(Skip::Nothing);
 
 /// [`run`] under each pair order (`matmul::PairOrder`; `None` the default), in one session: the
 /// program caches key on the order.
-fn run_orders(
-    no_drain: bool,
-    throttle: [u32; 2],
-    orders: &[Option<tt_kernels::matmul::PairOrder>],
-) {
-    tt_kernels::matmul::probe_no_drain(no_drain);
+fn run_orders(throttle: [u32; 2], orders: &[Option<tt_kernels::matmul::PairOrder>]) {
     tt_kernels::matmul::probe_throttle(throttle[0], throttle[1]);
     let skip = *SKIP.lock().unwrap();
     tt_kernels::tensor::probe_skip_a_reads(skip == Skip::A);
@@ -143,9 +135,8 @@ fn run_orders(
             if let Some(order) = order {
                 tt_kernels::matmul::set_pair_order(order);
             }
-            let drain = format!(
-                "{}, throttle {}/{}{}{}",
-                if no_drain { "no drain" } else { "drained" },
+            let variant = format!(
+                "throttle {}/{}{}{}",
                 throttle[0],
                 throttle[1],
                 order.map_or(String::new(), |o| format!(", {o:?}")),
@@ -181,19 +172,19 @@ fn run_orders(
             for (what, b, bv, fidelity) in cases {
                 let (us, out) = replay_us(&mut s, &a, b, fidelity);
                 let tflops = flops / us / 1e6;
-                if !no_drain && skip == Skip::Nothing {
+                if skip == Skip::Nothing {
                     for i in (0..m).step_by(97).chain([m - 1]) {
                         for j in (0..n).step_by(101).chain([n - 1]) {
                             let exact: f32 = (0..k).map(|q| av[i * k + q] * bv[q * n + j]).sum();
-                            assert_eq!(out[i * n + j], exact, "{what}, {drain}: ({i}, {j})");
+                            assert_eq!(out[i * n + j], exact, "{what}, {variant}: ({i}, {j})");
                         }
                     }
                 }
                 println!(
-                    "MEASURE pair cost [{m},{k}]@[{k},{n}] {what}, {drain}: {us:.1} us, {tflops:.2} TFLOPS"
+                    "MEASURE pair cost [{m},{k}]@[{k},{n}] {what}, {variant}: {us:.1} us, {tflops:.2} TFLOPS"
                 );
                 println!(
-                    "BENCH {{\"kind\":\"result\",\"key\":\"pair cost [{m},{k}]@[{k},{n}] {what}, {drain}\",\"unit\":\"TFLOPS\",\"timed\":\"host\",\"median\":{tflops},\"p10\":{tflops},\"p90\":{tflops},\"n\":7}}"
+                    "BENCH {{\"kind\":\"result\",\"key\":\"pair cost [{m},{k}]@[{k},{n}] {what}, {variant}\",\"unit\":\"TFLOPS\",\"timed\":\"host\",\"median\":{tflops},\"p10\":{tflops},\"p90\":{tflops},\"n\":7}}"
                 );
             }
             }
@@ -208,31 +199,25 @@ fn run_orders(
 #[test]
 #[ignore = "a probe: cargo xtask bench --filter silicon_probe_pair_cost"]
 fn pair_cost() {
-    run(false, [0, 0]);
-}
-
-#[test]
-#[ignore = "a probe: cargo xtask bench --filter silicon_probe_pair_cost"]
-fn pair_cost_without_the_drain() {
-    run(true, [0, 0]);
+    run([0, 0]);
 }
 
 #[test]
 #[ignore = "a probe: cargo xtask bench --filter silicon_probe_pair_cost"]
 fn pair_cost_unpacker0_x2() {
-    run(false, [1, 0]);
+    run([1, 0]);
 }
 
 #[test]
 #[ignore = "a probe: cargo xtask bench --filter silicon_probe_pair_cost"]
 fn pair_cost_unpacker0_x4() {
-    run(false, [2, 0]);
+    run([2, 0]);
 }
 
 #[test]
 #[ignore = "a probe: cargo xtask bench --filter silicon_probe_pair_cost"]
 fn pair_cost_both_x2() {
-    run(false, [1, 1]);
+    run([1, 1]);
 }
 
 /// Every pair order (`TT_PAIR_ORDERS`, comma-separated `faces,phases,auto,srca,srcb,tiles`; all by
@@ -258,7 +243,7 @@ fn pair_orders() {
             })
             .collect(),
     };
-    run_orders(false, [0, 0], &orders);
+    run_orders([0, 0], &orders);
 }
 
 /// [`pair_orders`] with `A`'s gathers left out, then every gather (`TT_PAIR_ORDERS` as there):

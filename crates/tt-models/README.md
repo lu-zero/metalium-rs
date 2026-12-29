@@ -6,6 +6,7 @@ model's own reference code. The crate also holds what the language models share:
 generation, sampling, batching, pipelines.
 
 Development-only (`DEV_ONLY` in `xtask/src/ship.rs`, because `burn-flex` is its oracle).
+The library does not depend on `burn-flex`: its tests do, and so does `glimmer-acceptance`, through the feature `oracle`.
 [`tt-serve`](../tt-serve/README.md) serves its language models.
 
 ## Models
@@ -26,6 +27,11 @@ Development-only (`DEV_ONLY` in `xtask/src/ship.rs`, because `burn-flex` is its 
 photographs, 3.8 GB. Every other checkpoint comes only by name. Files are pinned in `PINS.toml` by commit, length and
 SHA-256 and land in `vendor/weights/<name>/`, which is not committed. `load::set_weights_dir` reads another directory.
 
+**Benchmarks.** A model's `benchmarks/` folder, beside its README, holds its current speed, where the time goes, a cut of
+the profile that `cargo xtask profile` reads, and how to measure it again. [Qwen4](src/qwen4/benchmarks/README.md) has
+one; copy its layout. A new measurement replaces the old one, whose history is in the
+[performance log](../../docs/learnings/performance-log.md).
+
 ## Shared machinery
 
 | Module | What |
@@ -36,8 +42,9 @@ SHA-256 and land in `vendor/weights/<name>/`, which is not committed. `load::set
 | `kv_cache`, `rope`, `short_conv` | A cache whose passes have the same shapes at every position; rotary tables; causal convolutions and their state |
 | `chosen_keys`, `attention_sinks` | Attention over chosen keys ([sparse attention](../../docs/guide/attention.md#sparse-attention-over-chosen-keys)); attention with a bias and sinks |
 | `moe` | Routing and experts ([guide](../../docs/guide/mixture-of-experts.md)) |
-| `pipeline` | `StagedDecoder`, `TracedPipeline`: a model's halves on two cards ([guide](../../docs/guide/multi-card.md)) |
+| `pipeline` | `StagedDecoder`, `TracedPipeline`: a model's layers in stages, one a card ([guide](../../docs/guide/multi-card.md)) |
 | `batched` | `TracedBatch`: one step for up to 32 sequences |
+| `parallel` | A model dealt over cards: `Link` between shards, `ShardSpec`, `StageSpec`, `partition_layers`, and `StateTraces` over one card or several |
 | `speculative` | The rule every decoder of guessed tokens accepts by (`accept`), and greedy speculative decoding for any `Verifier` and `Drafter` |
 | `prefix_store`, `saved` | Earlier prompts kept on the card and in the host's memory |
 | `prompt_sets` | Prompts with the reference's continuations and top-5 logits, and `agreement` |
@@ -130,4 +137,4 @@ cargo xtask bench --release --device 0 --filter silicon_bench_models::smollm2_de
 7. **`for_inference`** under the performance contract, a prompt set, and agreement floors recorded in the gate
    ([ADR 0008](../../docs/adr/0008-the-performance-contract-is-held-to-the-base-model-not-to-bits.md)).
 8. **Two cards** if it does not fit one ([guide](../../docs/guide/multi-card.md)), a bench, a README beside the
-   module, and [`tt-serve`](../tt-serve/README.md#adding-a-model).
+   module with its [benchmarks](#models), and [`tt-serve`](../tt-serve/README.md#adding-a-model).

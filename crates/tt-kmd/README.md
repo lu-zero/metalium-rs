@@ -10,7 +10,7 @@ The silicon `Transport`: one Blackhole card through `/dev/tenstorrent/N` and Ten
 | `Kmd::open(index)`, `Kmd::enumerate()` | Open a card, refusing a driver whose API version is not `PINNED_API_VERSION`; list the cards |
 | `Kmd::lock_card` | The driver lock (`SESSION_LOCK`) that gives a card one owner across processes |
 | `Kmd::allocate_tlb`, `free_tlb` | Windows, which the driver shares out between processes |
-| `Kmd::pin_host` | Host memory the card's movers reach themselves (`host::HostBuffer`): DMA without the host's slow uncached copies |
+| `Kmd::pin_host` | Host memory the card's movers reach themselves (`host::HostBuffer`): DMA without the host's slow uncached copies. Its slices are `unsafe`: the card must have no DMA under way in them. Memory the driver will not unpin is reported and stays mapped |
 | `Kmd::set_cleanup_write`, `CleanupWrite` | A NoC write the driver makes when the descriptor closes, however the process ends. It holds a tile's cores in reset after a crash. `CleanupWrite` has its own descriptor and maps no BAR, so one an extra tile is cheap |
 | `Kmd::telemetry` | The driver's sysfs attributes |
 | `auto_reset_timeout()` | The driver's ARC watchdog setting |

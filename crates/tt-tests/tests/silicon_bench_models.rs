@@ -59,6 +59,17 @@ fn bench_config() -> Config {
     }
 }
 
+/// [`bench_config`], attached under the contract the bench's traces are captured under
+/// ([`bench_contract`]). A bench that compares a trace with the eager schedule needs it: the
+/// model's own contract is a scope on the calling thread, which the eager ops of `burn_tt::Tt` do
+/// not see (`burn_tt::with_numerics`), so they would run under the reference contract.
+fn contract_config() -> Config {
+    Config {
+        numerics: weight_storage_probe().is_none().then(|| bench_contract().0),
+        ..bench_config()
+    }
+}
+
 fn card() -> usize {
     std::env::var("TT_SILICON_DEVICE")
         .ok()
@@ -960,7 +971,8 @@ fn traced_generation() {
         .unwrap_or(512);
     // The model (`TT_GEN_MODEL`): its preset and the weights `cargo xtask fetch-weights` puts in
     // place. burn-flex's baseline takes `TT_GEN_FLEX_SAMPLES` samples (SmolLM2-1.7B on the host
-    // takes about a minute a sample), and each generation `TT_GEN_NEW` tokens.
+    // takes about a minute a sample; 0 leaves the baseline out), and each generation `TT_GEN_NEW`
+    // tokens. `TT_GEN_CHECKPOINT` times a quantized checkpoint of the model ([`quantized`]).
     let name = std::env::var("TT_GEN_MODEL").unwrap_or_else(|_| "smollm2-135m".into());
     let config = match name.as_str() {
         "smollm2-135m" => SMOLLM2_135M,
@@ -976,7 +988,7 @@ fn traced_generation() {
     let flex_samples = env("TT_GEN_FLEX_SAMPLES", SAMPLES);
     let new = env("TT_GEN_NEW", 64);
     // burn-flex, eager, growing cache.
-    {
+    if flex_samples > 0 {
         let (m, _) =
             Llama::<Flex>::pretrained(&config, &name, Precision::F32, &FlexDevice).unwrap();
         for len in GEN_PROMPTS {
@@ -1037,7 +1049,7 @@ fn traced_generation() {
         buckets,
         new,
     };
-    with_device(bench_config(), |d| {
+    with_device(contract_config(), |d| {
         conditions(card());
         if std::env::var("TT_GEN_FUSION").is_ok_and(|v| v == "0") {
             traced_generation_on::<TtBackend>(&d, &run, " on TtBackend");
@@ -1458,9 +1470,38 @@ fn bench_contract() -> (burn_tt::Numerics, tt_models::quant::WeightOptions) {
     )
 }
 
-/// The plan a bench's model is stored by: [`weight_storage_probe`]'s, else [`bench_contract`]'s.
+/// The checkpoint `tt-quant export` wrote that [`traced_generation`] and
+/// [`traced_generation_stream_ceiling`] time in place of `TT_GEN_MODEL`'s own weights:
+/// `TT_GEN_CHECKPOINT`, its absolute directory.
+fn quantized() -> Option<(String, tt_models::quant::QuantManifest)> {
+    let dir = std::env::var("TT_GEN_CHECKPOINT").ok()?;
+    let manifest = tt_models::quant::QuantManifest::read(dir.as_ref());
+    Some((dir, manifest.unwrap_or_else(|e| panic!("{e}"))))
+}
+
+/// The plan a bench's model is stored by: [`weight_storage_probe`]'s, else a [`quantized`]
+/// checkpoint's, else [`bench_contract`]'s.
 fn bench_plan() -> tt_models::quant::Plan {
     use tt_models::quant::Plan;
+    if let (None, Some((_, manifest))) = (weight_storage_probe(), quantized()) {
+        // The manifest names the fused matrices, `weight_bytes` counts the unfused ones.
+        let parts = [
+            ("qkv", &["q_proj", "k_proj", "v_proj"][..]),
+            ("gate_up", &["gate_proj", "up_proj"]),
+            ("embed_tokens", &["embed_tokens", "lm_head"]),
+        ];
+        return manifest
+            .formats
+            .iter()
+            .fold(Plan::new(), |plan, (name, f)| {
+                match parts.iter().find(|(whole, _)| name.contains(whole)) {
+                    Some((whole, parts)) => parts
+                        .iter()
+                        .fold(plan, |plan, part| plan.rule(&name.replace(whole, part), *f)),
+                    None => plan.rule(name, *f),
+                }
+            });
+    }
     match weight_storage_probe() {
         Some(Some(format)) => Plan::stored_weights(format),
         Some(None) => Plan::new(),
@@ -1488,6 +1529,13 @@ fn bench_model<B: burn_tt::storage::StorageBackend>(m: Llama<B>, fused: bool) ->
         };
     }
     let (numerics, options) = bench_contract();
+    if let Some((dir, manifest)) = quantized() {
+        println!(
+            "BENCH {{\"kind\":\"conditions\",\"numerics\":\"{}\",\"checkpoint\":\"{dir}\"}}",
+            numerics.name()
+        );
+        return m.for_inference_as(numerics, options, &manifest.plan());
+    }
     println!(
         "BENCH {{\"kind\":\"conditions\",\"numerics\":\"{}\",\"mlp_bfp4\":{},\"untied_head\":{},\"f32_kv_cache\":{}}}",
         numerics.name(),
@@ -1529,15 +1577,13 @@ fn weight_bytes<B: burn::tensor::backend::Backend>(m: &Llama<B>) -> f64 {
                 path
             };
             let format = match self.1.format(&path) {
-                Format::Bf16Stored => TileFormat::BF16,
+                Format::Bf16Stored | Format::Bf16 => TileFormat::BF16,
                 Format::Bfp8 => TileFormat::BFP8,
                 Format::Bfp4 => TileFormat::BFP4,
                 Format::Bfp2 => TileFormat::BFP2,
                 _ => TileFormat::FP32,
             };
-            let image = format.image();
-            let datum = (image.total_bytes() - image.header_bytes()) as f64
-                / TileFormat::TILE_DATUMS as f64;
+            let datum = format.data_bytes() as f64 / TileFormat::TILE_DATUMS as f64;
             self.2 += p.val().shape().num_elements() as f64 * datum;
         }
     }
@@ -1571,9 +1617,7 @@ fn qwen_step_bytes<B: burn::tensor::backend::Backend>(
                 (2, Format::Bfp2) => TileFormat::BFP2,
                 _ => TileFormat::FP32,
             };
-            let image = format.image();
-            let datum = (image.total_bytes() - image.header_bytes()) as f64
-                / TileFormat::TILE_DATUMS as f64;
+            let datum = format.data_bytes() as f64 / TileFormat::TILE_DATUMS as f64;
             self.2 += p.val().shape().num_elements() as f64 * datum;
         }
     }
@@ -1605,7 +1649,8 @@ fn traced_generation_on<B: tt_models::generate::TracedBackend>(
     let prompt = |len: usize| gen_prompt(len, config.vocab);
     {
         let d = *d;
-        let (m, _) = Llama::<B>::pretrained(config, name, Precision::F32, &d).unwrap();
+        let weights = quantized().map_or(name.to_string(), |(dir, _)| dir);
+        let (m, _) = Llama::<B>::pretrained(config, &weights, Precision::F32, &d).unwrap();
         // What a decode step reads at least: every parameter once, in its stored format (counted
         // before fusing).
         let weight_bytes = weight_bytes(&m);
@@ -2245,7 +2290,9 @@ fn traced_generation_stream_ceiling() {
             std::env::var("TT_IN_FLIGHT_CAP").unwrap_or_default(),
             std::env::var("TT_STREAM_CAP_BF16").unwrap_or_default(),
         );
-        let (m, _) = Llama::<burn_tt::Tt>::pretrained(&config, &name, Precision::F32, &d).unwrap();
+        let weights = quantized().map_or(name.clone(), |(dir, _)| dir);
+        let (m, _) =
+            Llama::<burn_tt::Tt>::pretrained(&config, &weights, Precision::F32, &d).unwrap();
         let m = bench_model(m, true);
         // `TT_GEN_PROGRAM_LOG=<file>`: every unit's program cache calls through the builds and the
         // generations, one `unit<TAB>event` a line (`tt_kernels::program_cache::Event`): what
@@ -2506,7 +2553,7 @@ fn qwen35_traced_generation_in<B: tt_models::generate::TracedBackend>(suffix: &s
         tiles: std::env::var_os("TT_TILES")
             .is_none()
             .then_some(burn_tt::TileChoice::All),
-        ..Config::default()
+        ..contract_config()
     };
     with_device(config, |d| {
         conditions(card());
@@ -2951,7 +2998,7 @@ fn qwen4_pipeline_generation_on_cards_on<B: tt_models::generate::TracedBackend>(
             let runs = Stats::of(runs.collect::<Vec<f64>>());
             let slots = g.slot_times();
             for (i, s) in slots.iter().enumerate() {
-                let [a, b] = s.replay.map(|r| r.map_or(0.0, ms));
+                let [a, b] = [0, 1].map(|c| s.replay[c].map_or(0.0, ms));
                 eprintln!(
                     "{n} tokens, slot {i}: card 0 {a:.2} ms, card 1 {b:.2} ms, slot {:.2} ms, \
                      overlap at least {:.2} ms, difference {:.2} ms, hop {:.2} ms, host before it \
@@ -2984,7 +3031,7 @@ fn qwen4_pipeline_generation_on_cards_on<B: tt_models::generate::TracedBackend>(
                 ("host between slots", slots.iter().map(|s| ms(s.host)).sum()),
                 (
                     "state kept",
-                    slots.iter().flat_map(|s| s.kept).map(ms).sum(),
+                    slots.iter().flat_map(|s| &s.kept).map(|d| ms(*d)).sum(),
                 ),
             ] {
                 let key = format!("{name}, prefill of {n} tokens: {what}, its slots' sum");
@@ -2999,7 +3046,7 @@ fn qwen4_pipeline_generation_on_cards_on<B: tt_models::generate::TracedBackend>(
             let run = g.generate_tokens(CASES[0].prompt, 32).unwrap();
             let slots = g.slot_times();
             for two in slots[slots.len() - 2 * 31..].chunks(2) {
-                (0..2).for_each(|c| phases[c].push(two[c]));
+                (0..2).for_each(|c| phases[c].push(two[c].clone()));
             }
             if i == 0 {
                 eprintln!("tokens: {:?}", run.tokens);

@@ -392,7 +392,7 @@ fn a_decoder_s_steps_write_their_caches_in_place() {
                     // the row it is, not copied.
                     index_copies += ops
                         .iter()
-                        .filter(|op| op.label == "float_scatter_nd" && op.what == "block copy list")
+                        .filter(|op| op.label == "cache/write_rows" && op.what == "block copy list")
                         .count();
                 }
             }
@@ -506,7 +506,7 @@ fn a_position_major_cache_writes_the_projection_s_row_as_it_is() {
                 if key.starts_with("Step") {
                     repacks += ops
                         .iter()
-                        .filter(|op| op.label == "float_scatter_nd" && relays.contains(&op.what))
+                        .filter(|op| op.label == "cache/write_rows" && relays.contains(&op.what))
                         .count();
                 }
             }

@@ -397,3 +397,51 @@ fn checked_integer_trace_replays_changed_divisors_on_two_tiles() {
         },
     );
 }
+
+/// Part of a longer buffer, which a slice of whole tiles leaves where it is: the operand, the divisor
+/// and both, by rows and by columns. Nothing reads a slice back before it divides, which would make
+/// it a tensor of its own.
+#[test]
+fn a_slice_divides_as_a_tensor_of_its_own() {
+    with_device(Config::default(), |d| {
+        let (a, b) = (|i: i32| i * 7919 - 900_000, |i: i32| i % 13 - 20);
+        let div: fn(i32, i32) -> i32 = |a, b| a / b;
+        let rem: fn(i32, i32) -> i32 = |a, b| ((a % b) + b) % b;
+        let of = |values: Vec<i32>, dims: [usize; 2]| {
+            Tensor::<TtBackend, 2, Int>::from_data(TensorData::new(values, dims), &d)
+        };
+        let got = |t: Tensor<TtBackend, 2, Int>| t.into_data().to_vec::<i32>().unwrap();
+        for (dims, dim) in [([128, 3], 0), ([3, 128], 1), ([1, 128], 1)] {
+            let cols = dims[1];
+            let all = 0..(dims[0] * cols) as i32;
+            let held = |i: &i32| {
+                let at = [*i as usize / cols, *i as usize % cols][dim];
+                (32..96).contains(&at)
+            };
+            let kept: Vec<i32> = all.clone().filter(held).collect();
+            let slice =
+                |f: fn(i32) -> i32| of(all.clone().map(f).collect(), dims).narrow(dim, 32, 64);
+            let own = |f: fn(i32) -> i32| {
+                let mut part = dims;
+                part[dim] = 64;
+                of(kept.iter().map(|&i| f(i)).collect(), part)
+            };
+            for (op, name) in [(div, "div"), (rem, "rem")] {
+                let run = |x: Tensor<TtBackend, 2, Int>, y| match name {
+                    "div" => x / y,
+                    _ => x.remainder(y),
+                };
+                let want: Vec<i32> = kept.iter().map(|&i| op(a(i), b(i))).collect();
+                assert_eq!(got(run(slice(a), slice(b))), want, "{name} {dims:?}");
+                assert_eq!(got(run(slice(a), own(b))), want, "{name} {dims:?}");
+                assert_eq!(got(run(own(a), slice(b))), want, "{name} {dims:?}");
+                let by = match name {
+                    "div" => slice(a).div_scalar(48),
+                    _ => slice(a).remainder_scalar(48),
+                };
+                let want: Vec<i32> = kept.iter().map(|&i| op(a(i), 48)).collect();
+                assert_eq!(got(by), want, "{name} by 48, {dims:?}");
+            }
+        }
+    });
+}

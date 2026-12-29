@@ -5,7 +5,7 @@ out why a product is slow. Most of a language model's time is products, so most 
 them.
 
 Code, under `crates/tt-kernels/src/`: `tile_op/matmul.rs` (the kernels), `tile_op/{dst,reuse,multicast}.rs`,
-`tensor.rs` (planning), `session.rs` (`matmul_dram*`, timing candidates), `shortlist.rs`. What Burn sees of a product
+`tensor/matmul_dram.rs` and `tensor/matmul_dram/` (planning), `session/ops/{matmul,batched}.rs` (`matmul_dram*`), `session/measure.rs` (timing candidates), `shortlist.rs`. What Burn sees of a product
 (ranks, dtypes, `MatmulMode`) is in [burn-op-notes.md](burn-op-notes.md); formats are in
 [storage-formats.md](storage-formats.md).
 
@@ -126,6 +126,10 @@ A stale or different choice costs speed, never bits: every schedule keeps the sa
   once their own reads are out. The cap is 2 reads, or 1 with weights laid by column, whose requests are larger: more
   would slow the small op they run beside. Prefetched reads have their own transaction id, so an op that drains its
   reads does not wait for them.
+  A one-row blocked product reads up to two chunks ahead, one a half of `B`'s ring. The first chunk's half is the upper
+  one, at the arena's end: an op that plans below it lets the first chunk be read, and that is the one the product waits
+  for. The mover holds two prefetches, so queueing both holds up nothing after them: their reads go out while the unit
+  waits. A third one issues what is left of the first two.
 - **Fewer units for one-row products.** From 32 tiles of `K`, a one-row product runs on 64 units with an F32 `B` and
   96 with a packed one. Every unit reads all of `A`, and more units queue on the channels.
 - **Even deal.** The columns of a one-row product are dealt evenly over all of its units, those that read ahead

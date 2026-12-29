@@ -425,7 +425,7 @@ mod tests {
         let format = BfpFormat::Bfp8;
         let image = format.image();
         let bytes = image.total_bytes() - image.header_bytes();
-        let stride = 1152;
+        let stride = bytes + 64;
         let mut out = vec![0u8; 4 * stride];
         let row = |r: usize| &v[r * cols..][..cols];
         pack_tiles(row, rows, cols, 0..4, format, &mut out, stride);

@@ -24,18 +24,18 @@ never holds a weight twice, and takes no GDDR that grows with the model.
 
 In execution order:
 
-1. [stabilize-and-startup.md](stabilize-and-startup.md) — PR triage (`#264`, `#280`, `#281`, `#142`, `#262`, `#194`),
-   the `#266` multicast hang (unblocking `#268` and Glimmer drafting), `profile` firmware headroom, and on-disk trace
-   snapshots.
-2. [configurable-multi-card.md](configurable-multi-card.md) — ring-only N-card extension point, `mesh_group` and
-   `LayoutSpec` (1- and 2-card configurable now; 4-card gated on `ttsim-x4`), and cross-model runtime generalization.
-3. [blackhole-native-ptq.md](blackhole-native-ptq.md) — offline Blackhole-native BFP PTQ (SmoothQuant/AWQ absorption,
-   BFP-block GPTQ, mixed-precision solver, pre-packed `.ttq` checkpoints).
-4. [serving-and-models.md](serving-and-models.md) — paged KV cache, card-pool `tt-serve-switch`, Qwen4/Glimmer polish,
+1. [blackhole-native-ptq.md](blackhole-native-ptq.md) — BFP4 and BFP2 weights by offline quantization
+   ([`tt-quant`](../../crates/tt-quant/README.md)), done for SmolLM2 and Muse Glimmer; Qwen4 is next.
+2. [serving-and-models.md](serving-and-models.md) — paged KV cache, card-pool `tt-serve-switch`, Qwen4/Glimmer polish,
    and `session.rs` cleanup (Inkling 2 Mini stays on hold).
-5. [prefill.md](prefill.md) — the 8,192-token prompt in 3 s or less.
-6. [training.md](training.md) — `Autodiff<Tt>` fusion fix, `TracedTrainingStep` parity, stateful optimizers, LLM
+3. [prefill.md](prefill.md) — the 8,192-token prompt in 3 s or less.
+4. [glimmer-read-overlap.md](glimmer-read-overlap.md) — Muse Glimmer's round is at 2.2 times its memory floor: weight
+   reads under the work before them, bounded before anything is built.
+5. [training.md](training.md) — `Autodiff<Tt>` fusion fix, `TracedTrainingStep` parity, stateful optimizers, LLM
    `Autodiff` ops, and LoRA fine-tuning.
+6. [code-quality.md](code-quality.md) — P0 soundness fixes, workspace lints and quality ratchets, parallel
+   decomposition of god files (`tensor.rs`, `server.rs`, `ops.rs`, `mover.rs`, models), trait
+   consolidation, typed configuration, and `tt-tests` binary consolidation.
 
 ## Prefill
 
@@ -76,7 +76,7 @@ wait for room, dense `A` multicast from spare units, and smaller items. Also ope
   join and leave, a paged pool instead of a whole cache each. `TracedBatch` shares one position. Its gate needs
   prompts of mixed lengths.
 - [ ] 256-token prompts at batch 32 read together: 8,192 rows overflow the program cache, so they run one at a time.
-- [ ] Batched attention's deal measured in the capture (it moves attention ~5%), and more attended lengths.
+- [ ] Batched attention's deal measured in the capture (it moves attention ~5%).
 - [ ] At 131,072 positions Qwen4's round and guess do not fit the program cache together: about 10.5 MB of programs go
   back a call on the second card, for one user or two. What that costs is not measured.
 - [ ] Several conversations' rows in one pipeline pass, instead of one conversation a pass.
@@ -85,6 +85,8 @@ wait for room, dense `A` multicast from spare units, and smaller items. Also ope
 
 **Qwen4-35B-A3B** ([README](../../crates/tt-models/src/qwen4/README.md))
 
+- [ ] A faster decode round: candidates and what each has at stake are in the model's
+  [improvements.md](../../crates/tt-models/src/qwen4/benchmarks/improvements.md); none is started.
 - [ ] Agreement with the base model on longer prompts, and past the range where attention is dense. Today: 128 positions
   after prompts of 19-27 tokens.
 - [ ] `assert_native_model` counts the n-gram rows' upload by size and token, not only as one allowed upload.
@@ -94,8 +96,7 @@ wait for room, dense `A` multicast from spare units, and smaller items. Also ope
 - [ ] Global attention over 263,040 keys: 20.3 ms an op alone (`1798212639`), about 3x its arithmetic's floor; 15.5 of it
   are unpacks and products.
 - [ ] Attention's merge as one op (three now); masks and indices made once a step (~0.5 ms).
-- [ ] Exchanges in BFP8: half the bytes, ~4 ms a step. Needs the agreement run again.
-- [ ] Drafting with `Muse-Glimmer-1.5-30B-assistant`: its acceptance and the cost of a pass over its tokens decide it.
+- [ ] A round's exchanges in BFP8, as a chunk's are: at most ~1 of 74 ms, and products of one tile row do not pack BFP8.
 - [ ] Agreement with the base model past 8,192 positions.
 
 **Inkling 2 Mini, on hold** ([README](../../crates/tt-models/src/inkling/README.md))
@@ -136,15 +137,15 @@ wait for room, dense `A` multicast from spare units, and smaller items. Also ope
 - [ ] Whether two cards building at once disturb each other's measured blocks: in the one cold start timed, two one-row
   products (`[1, 64, 64]`, 4 and 12 rows) kept the unshared product by 1% and 2.5%, where 33 of 34 earlier choices are
   the block. One more cold start each way, on a quiet host.
-- [ ] **Trace snapshots** ([guide](../guide/traced-execution.md#trace-snapshots)): on by default, and for generators other
-  than `TracedPipeline`.
-- [ ] Programs that do not have to be put back when traces alternate (~1.25 ms a MB).
+- [ ] Trace snapshots of the tensor-parallel device (`burn_tt::tp`), if a served model uses it: its engine's table of split
+  and pending buffers kept beside both cards' halves.
+- [ ] Programs that do not have to be put back when traces alternate. The list of copies is stored on the card; the
+  copies themselves remain.
 - [ ] Traces evicted from GDDR and stored again on demand, only if GDDR binds.
 - [ ] Traces captured automatically for a repeated graph under `Tt`.
 - [ ] Trace size: 1.5 GB for the 1.7B, against tt-metal's 56-70 MB for an 8B. Programs that do not grow with length, and
   entries shared across units.
 - [ ] The timing of block choices from the card's stamps: a loaded host can change a choice made by its clock.
-- [ ] Old files removed from the cache root.
 
 ## Two cards
 
@@ -158,7 +159,16 @@ it is scheduled.
 - [ ] Mesh training traces; packed BF16 on a mesh (widened to F32 today).
 - [ ] The Ethernet mover: TX queue 2's accept-ahead, a landing check of RX queue 2, a pause while the link retrains, a
   doorbell pushed into E1's L1 instead of polled.
-- [ ] More than two cards; a physical p300.
+- [ ] A ring of three or more real cards, and a physical p300: only the simulator has run more than two. `tt-dummy`
+  replays no trace of a ring.
+- [ ] Qwen4's stages cut by measured layer times: `partition_layers` is given equal ones, so the cut is by count. Two
+  cards first, where `slot_times` says what the halves lose.
+- [ ] Layouts no model has: Muse Glimmer in stages, or in stages of two shards (`ShardedGlimmer` holds every layer, and
+  its rings would be the stages' running state); Qwen4 in shards. Muse Glimmer has two key/value heads, so four shards
+  need a cache that two cards share.
+- [ ] One runner in place of `TracedGenerator`, `TracedPipeline` and `glimmer::traced::Traced`. They share their
+  traces' state, the kept conversations and the acceptance of guesses; what differs is how they schedule: Muse Glimmer
+  puts its slots in one pass, a pipeline one slot in each stage. Worth it with a third model that needs both.
 
 ## Training
 
@@ -205,12 +215,11 @@ The plan, with ordered phases and acceptance gates, is [training.md](training.md
 
 [silicon-operating-notes.md](../learnings/silicon-operating-notes.md), [isa-coverage.md](../learnings/isa-coverage.md)
 
-- [ ] Room in B's image: run `cargo xtask fw-size` before a large change. The first candidate is the `profile` stamps
-  inlined into `run_record`. Cold op families could load as validated L1 code.
 - [ ] Barrier pruning checked against declared tensors: the L1 half. The GDDR half is in `step283_l2_graph`.
-- [ ] `matmul::gpr_step` has no `gpr_settled` before its `WRCFG`s: show that it is safe, or add the wait.
-- [ ] What goes wrong when `UnpackToDst` fills the free half of `Dst` beside running `MVMUL`s. A cause would allow
-  overlapped reloads.
+- [ ] Units of one op whose multicasts meet on NoC #1 (`sandwich::linked` over several tile rows; opt-in,
+  `TT_OPERAND_REUSE=mcast` and `TT_RESIDENCY_ROWS=mcast`). For `linked`: groups as rectangles of units, one hub each at the
+  highest row and column, then a build-time refusal of an op whose trees meet. One hub makes every inverse of its
+  group: measure a Glimmer chunk.
 - [ ] Recovery after a refusal inside a launched pair is unverified on silicon (`step413_combine_dense`).
 - [ ] Reclaim B's mailbox bytes left by the deleted encoded reads (`dm::RESERVED_ENDPOINTS`).
 - [ ] The `ttinsn_t1` experiment image overflows T1's slot: slim or retire it.
@@ -219,32 +228,31 @@ The plan, with ordered phases and acceptance gates, is [training.md](training.md
 - [ ] FP16 packing of special values against silicon constants (`measured::SILICON` in `step143`).
 - [ ] Negative controls for the `step79`, `step80` and `step81` gates.
 - [ ] A check of the ARC firmware's version; upstream errata reconciled (tt-metal#16439).
-- [ ] The pinned ISA documentation brought up to date (`PINS.toml`).
 - [ ] 8- and 16-bit integer dtypes (each of Burn's integer operations wrapped to its width): only with a consumer. FP8
-  (E4M3) weight storage, if a five-bit-exponent product pays. For either, first `step473_eight_bit_formats` on a card.
+  (E4M3) weight storage, if a five-bit-exponent product pays.
 - [ ] Burn's portable quantization: only with a consumer.
 - [ ] If a bit-exact gate fails once and passes on a rerun, suspect Blackhole's di/dt non-determinism before the code,
   and record it in the operating notes.
 
 ## Code
 
-- [ ] **Losing knobs still in the code:** `TT_FOLLOW_RUNS`, `TT_BF16_PLANS`, `TT_IDLE_AHEAD_EARLY`, `dm::READ_FAST`
-  ([failed-approaches.md](../learnings/failed-approaches.md)). `TT_ROW_PRODUCTS`' comment says it was deleted.
-- [ ] `Session` (over 21,000 lines) split into program cache, residency, product planning, traces and transfers.
+All items below — plus P0 soundness fixes, lint/CI ratchets, trait consolidation, and `tt-tests` binary consolidation —
+are scheduled in [code-quality.md](code-quality.md).
+
+- [ ] `Session`'s fields (over 100, `session.rs`) grouped as its modules under `session/` use them.
 - [ ] One matmul entry through `TileOp`: retire `matmul_on`'s host-staged path. Port `rms_norm`, `rope`, `argmax` and
   `gather_rows` as they are touched.
 - [ ] One typed configuration: every `TT_*` value validated the same way, process-wide switches moved into the session.
 - [ ] `l1::Requirements::fuse` has no production caller. `tt-mnist` ships and depends on burn-flex: decide whether it
   may.
-- [ ] Typed errors for `session.rs`' `unwrap`s.
-- [ ] Doc comments attached to the wrong item in `inkling.rs`, `moe.rs` and `qwen4/model.rs`.
+- [ ] Typed errors for the `unwrap`s under `crates/tt-kernels/src/session/`.
+- [ ] Doc comments attached to the wrong item in `inkling.rs`, `inkling/{moe,tests}.rs`, `generate/tests.rs`,
+  `moe.rs`, `qwen35/norm.rs` and `qwen4/model/loader.rs`.
 
 ## Tooling and tests
 
 - [ ] `cargo xtask parity`: both stacks on one card, one table.
 - [ ] `cargo xtask conformance --silicon` does not check the card lock, as `silicon` and `bench` do.
-- [ ] `with_devices` and `with_mesh_device` open cards `0..n` whatever `--device` says. The lock guard refuses what it
-  knows.
 - [ ] The profile mode: refused on a mesh; prefill chunks replay too few times to be covered whole; a profile does not
   say which commit, card and settings it was run with.
 - [ ] Plans that predict time better: matrix products beyond `matmul_dram_inner`, and the changes in `plan-misses.tsv`.
@@ -255,7 +263,7 @@ The plan, with ordered phases and acceptance gates, is [training.md](training.md
 - [ ] SFPI as a pinned oracle ([recipe](../guide/adding-an-op.md#cross-check-against-sfpi-development-only)).
 - [ ] `silicon_link_bringup` run on the cards in its `fresh` and `stale` forms, if no run is on record.
 - [ ] Silicon gates on a nightly runner: CI has only the simulator.
-- [ ] For a published crate: a LICENSE file (and the documentation's CC BY-ND question), a pinned toolchain, firmware
+- [ ] For a published crate: a LICENSE file (and the documentation's CC BY-ND question), firmware
   embedded for crates.io, an API review, Burn's dispatch upstream.
 
 ## Not planned
