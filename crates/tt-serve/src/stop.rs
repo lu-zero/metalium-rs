@@ -13,6 +13,7 @@
 use std::time::Duration;
 
 use tokio::sync::watch;
+use tracing::{info, warn};
 
 /// How far the server's end has come.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -93,8 +94,8 @@ impl Stop {
 async fn follow(mut signal: impl AsyncFnMut(), grace: Duration, phase: &watch::Sender<Phase>) {
     signal().await;
     phase.send_replace(Phase::Stopping);
-    eprintln!(
-        "tt-serve: stopping: the replies under way have {} s to finish (a second signal ends them); \
+    info!(
+        "stopping: the replies under way have {} s to finish (a second signal ends them); \
          then the cards are closed",
         grace.as_secs()
     );
@@ -105,8 +106,8 @@ async fn follow(mut signal: impl AsyncFnMut(), grace: Duration, phase: &watch::S
     phase.send_replace(Phase::Cut);
     loop {
         signal().await;
-        eprintln!(
-            "tt-serve: still closing the cards. Killing the process now can leave them needing a \
+        warn!(
+            "still closing the cards. Killing the process now can leave them needing a \
              reset"
         );
     }

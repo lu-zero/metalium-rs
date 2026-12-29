@@ -38,7 +38,7 @@
 //! of their own.
 
 use burn::tensor::backend::Backend;
-use burn::tensor::{Bool, DType, IndexingUpdateOp, Int, Tensor};
+use burn::tensor::{Bool, DType, Int, Tensor};
 
 /// Every layer's keys and values, and the positions `0..max_len` a step's position is compared
 /// with.
@@ -539,14 +539,8 @@ impl<B: Backend> FixedWrite<B> {
                 let [_, _, max_len, w] = shape;
                 assert_eq!(rows.dims(), [n * t, 1], "a row a token");
                 debug_assert_eq!(w, kv * d);
-                cache
-                    .reshape([n * max_len, kv, d])
-                    .scatter_nd(
-                        rows.clone(),
-                        new.swap_dims(1, 2).reshape([n * t, kv, d]),
-                        IndexingUpdateOp::Assign,
-                    )
-                    .reshape(shape)
+                let new = new.swap_dims(1, 2).reshape([n * t, kv, d]);
+                burn_tt::write_rows(cache.reshape([n * max_len, kv, d]), rows, new).reshape(shape)
             }
             // Few rows go one at a time, as a step's: three at once took 0.53 ms a layer on one
             // unit (`1798146028`), a step's some 0.02 each.
@@ -565,14 +559,8 @@ impl<B: Backend> FixedWrite<B> {
                 // Each head's new rows written over the cache's: nothing else is read or moved.
                 let [_, _, max_len, _] = shape;
                 assert_eq!(rows.dims(), [n * kv * t, 1], "a row a head and token");
-                cache
-                    .reshape([n * kv * max_len, d])
-                    .scatter_nd(
-                        rows.clone(),
-                        new.reshape([n * kv * t, d]),
-                        IndexingUpdateOp::Assign,
-                    )
-                    .reshape(shape)
+                let new = new.reshape([n * kv * t, d]);
+                burn_tt::write_rows(cache.reshape([n * kv * max_len, d]), rows, new).reshape(shape)
             }
         }
     }

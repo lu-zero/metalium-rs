@@ -248,7 +248,8 @@ impl<T: Transport> Device<T> {
         tile: EthTile,
     ) -> Result<std::result::Result<(), WaitError>> {
         let status = eth::txq_base(eth::DATA_QUEUE) + eth::txq::STATUS;
-        let r = self.wait_for_mailbox(window, tile.coord(), status, status, 100_000, |s| {
+        // A register, not a mailbox: no value of it says that firmware panicked.
+        let r = self.wait_for_register(window, tile.coord(), status, 100_000, |s| {
             s & eth::txq::STATUS_CMD_ONGOING == 0
         })?;
         Ok(r.map(|_| ()))
@@ -356,6 +357,28 @@ impl<T: Transport> Device<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core_control::fake::{device, ScriptedTile};
+    use crate::tlb::WindowKind;
+
+    /// A busy transmit queue is a timeout whatever its status register reads, the word firmware
+    /// publishes for a panic included, and gets no command.
+    #[test]
+    fn a_busy_queue_is_never_reported_as_a_firmware_panic() {
+        let status = eth::txq_base(eth::DATA_QUEUE) + eth::txq::STATUS;
+        let busy = mailbox::status::PANICKED;
+        assert_ne!(busy & eth::txq::STATUS_CMD_ONGOING, 0);
+        let mut d = device(ScriptedTile::reading(status, move |_| busy));
+        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+        let x = Ethernet::FULL.tiles().next().unwrap();
+        let tile = Ethernet::FULL.tile(x).unwrap();
+        let (src, dest) = (eth::BUFFERS.start, eth::BUFFERS.start + 64);
+        let r = d.eth_tt_link_write(&w, tile, src, dest, 64).unwrap();
+        assert!(
+            matches!(r, Err(WaitError::TimedOut { last_status, .. }) if last_status == busy),
+            "{r:?}"
+        );
+        assert!(d.transport().writes.is_empty(), "no command while busy");
+    }
 
     #[test]
     fn firmware_l1_is_a_hazard() {

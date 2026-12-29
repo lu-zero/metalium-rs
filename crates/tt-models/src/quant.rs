@@ -19,9 +19,11 @@ use burn::module::{Module, ModuleMapper, Param};
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Tensor, TensorData};
 use burn_tt::storage::{StorageBackend, StorageFormat, TensorStorageExt};
+use serde::{Deserialize, Serialize};
 
 /// A number format a matrix or an activation can be held in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Format {
     F32,
     Bf16,
@@ -179,6 +181,76 @@ impl Plan {
             .iter()
             .find(|(pattern, _)| name.contains(pattern.as_str()))
             .map_or(Format::F32, |(_, f)| *f)
+    }
+}
+
+/// The formats a quantized checkpoint was made for (`tt-quant`), kept beside its weights as
+/// [`QuantManifest::FILE`]. The weights are an ordinary checkpoint of BF16 values, each matrix's
+/// already on its format's grid, so storing it in that format is exact, whoever packs it; stored in
+/// another it is rounded again, so the two files belong together.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuantManifest {
+    /// [`QuantManifest::VERSION`] when written.
+    pub format_version: u32,
+    /// The checkpoint the weights were quantized from.
+    pub base_model: String,
+    /// SHA-256 of the calibration set.
+    pub calibration: String,
+    /// The format of every matrix, by its parameter path in the model as inference holds it (its
+    /// projections fused: `layers.3.mlp.gate_up.weight`).
+    pub formats: std::collections::BTreeMap<String, Format>,
+    /// The accuracy its formats were chosen for, in words, and what was measured of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<Kept>,
+}
+
+/// What a quantized model keeps of the original on text it was not calibrated on: means over
+/// `positions` next-token predictions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Kept {
+    pub positions: usize,
+    /// The correlation of a position's logits with the original's.
+    pub pcc: f64,
+    /// The share whose likeliest token is the original's.
+    pub top1: f64,
+    /// The Kullback-Leibler divergence from the original's distribution, in nats.
+    pub kl: f64,
+}
+
+impl QuantManifest {
+    pub const FILE: &str = "quant_manifest.json";
+    pub const VERSION: u32 = 1;
+
+    /// The manifest of the checkpoint in `dir`.
+    pub fn read(dir: &std::path::Path) -> Result<Self, String> {
+        let path = dir.join(Self::FILE);
+        let at = |e: String| format!("{}: {e}", path.display());
+        let text = std::fs::read(&path).map_err(|e| at(e.to_string()))?;
+        let manifest: Self = serde_json::from_slice(&text).map_err(|e| at(e.to_string()))?;
+        if manifest.format_version != Self::VERSION {
+            return Err(at(format!(
+                "version {}, not {}",
+                manifest.format_version,
+                Self::VERSION
+            )));
+        }
+        Ok(manifest)
+    }
+
+    pub fn write(&self, dir: &std::path::Path) -> Result<(), String> {
+        let path = dir.join(Self::FILE);
+        let text = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// The plan that stores each matrix in its format.
+    pub fn plan(&self) -> Plan {
+        self.formats
+            .iter()
+            .fold(Plan::new(), |plan, (name, format)| plan.rule(name, *format))
     }
 }
 
@@ -402,6 +474,59 @@ mod tests {
             formats(Numerics::Performance, true),
             [Bf16, Bfp8, Bfp8, Bfp4, Bfp4, Bfp4, Bfp8, Bfp8]
         );
+    }
+
+    #[test]
+    fn a_manifest_read_back_plans_the_same_formats() {
+        let name = |l: usize| format!("layers.{l}.mlp.gate_up.weight");
+        let formats = [Format::Bfp4, Format::Bfp2, Format::Bf16Stored];
+        // Layers 1, 11 and 21, whose names must not match each other's.
+        let manifest = QuantManifest {
+            format_version: QuantManifest::VERSION,
+            base_model: "m".into(),
+            calibration: "c".into(),
+            formats: (0..3).map(|i| (name(10 * i + 1), formats[i])).collect(),
+            goal: Some("PCC >= 0.99".into()),
+            kept: Some(Kept {
+                positions: 7,
+                pcc: 0.991,
+                top1: 0.95,
+                kl: 0.02,
+            }),
+        };
+        // One written before there were goals.
+        let plain =
+            r#"{"format_version": 1, "base_model": "m", "calibration": "c", "formats": {}}"#;
+        assert_eq!(
+            serde_json::from_str::<QuantManifest>(plain).unwrap().kept,
+            None
+        );
+        let dir = std::env::temp_dir().join(format!("quant-manifest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        manifest.write(&dir).unwrap();
+        let read = QuantManifest::read(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(read, Ok(manifest.clone()));
+        let plan = manifest.plan();
+        for (i, format) in formats.into_iter().enumerate() {
+            assert_eq!(plan.format(&name(10 * i + 1)), format);
+        }
+        assert_eq!(plan.format(&name(2)), Format::F32);
+    }
+
+    /// What lets a card hold a matrix of any format in BFP8 while mixes are measured
+    /// (`crate::glimmer::traced::TracedTexts`).
+    #[test]
+    fn bfp8_has_every_value_of_the_narrower_formats() {
+        for format in [Format::Bfp4, Format::Bfp2] {
+            let held = bfp_round_trip(&data(), 32, format);
+            assert_ne!(held, data());
+            assert_eq!(bfp_round_trip(&held, 32, Format::Bfp8), held, "{format:?}");
+            // An exponent above any value's own, as a rounding may choose: 1, 0 and -1 of it.
+            let step = [0.25f32, 0.0, -0.25, 0.0].repeat(8);
+            assert_eq!(bfp_round_trip(&step, 32, Format::Bfp8), step);
+        }
+        assert_ne!(bfp_round_trip(&data(), 32, Format::Bfp8), data());
     }
 
     fn data() -> Vec<f32> {

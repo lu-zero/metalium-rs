@@ -6,27 +6,33 @@ tensor's storage, and conversion happens only where a kernel unpacks or packs.
 
 Code: `burn-tt/src/storage.rs` (storage of a Burn tensor), `burn-tt/src/numerics.rs` (contracts),
 `tt-models/src/{quant,fp8}.rs` (a model's formats), `tt-kernels/src/{bfp,tensor,matmul}.rs` (images, layouts, routes),
-`tt-kernels/src/index.rs` (dense rows).
+`tt-kernels/src/index/dense.rs` (dense rows).
 
 ## Dtype and storage
 
 A tensor has a **dtype**, which is what Burn sees and computes in, and a **storage format**, which is how its bytes
 lie. Most tensors are F32 stored as F32. A weight is usually F32 by dtype and packed in storage.
 
-| Storage | Bytes a tile image | Values it holds |
+| Storage | Bytes a tile | Values it holds |
 |---|---|---|
 | F32 | 4,096 and a 16-byte header, in a slot of 4,160 | all |
 | BF16 | 2,048 and a header, in a slot of 2,112 | 8 significant bits, F32's exponents |
-| BFP8 | 1,104 | 7 magnitude bits, one exponent a run of 16 columns |
-| BFP4 | 592 | 3 magnitude bits, the same exponents |
-| BFP2 | 336 | 1 magnitude bit, the same exponents |
+| BFP8 | 1,088, its slot | 7 magnitude bits, one exponent a run of 16 columns |
+| BFP4 | 576, its slot | 3 magnitude bits, the same exponents |
+| BFP2 | 320, its slot | 1 magnitude bit, the same exponents |
 
 BF16 and F16 are also dtypes: a tensor computed in that type. FP8 (E4M3) is a checkpoint format only. `tt_models::fp8`
 decodes it on the host, with its scales, and the result is stored as one of the formats above.
 
+A block-float tile is its exponents and datums alone, which fill whole 64-byte units, so tiles lie end to end with
+nothing between them. F32 and BF16 tiles keep room for a 16-byte header. No unpacker reads a header, but each steps
+over one, so a block-float tile's base address is 16 bytes before its slot. `TileFormat::data_offset` and
+`TileFormat::image_at` (`tt-isa`) hold this rule. Take addresses from them, never from `TILE_DATA`, where a tile may be
+block float.
+
 ```rust
 use burn_tt::storage::{StorageFormat, TensorStorageExt};
-let w = w.with_storage(StorageFormat::Bfp8);       // logical F32, 1,104 bytes a tile
+let w = w.with_storage(StorageFormat::Bfp8);       // logical F32, 1,088 bytes a tile
 assert_eq!(w.storage_format(), StorageFormat::Bfp8);
 ```
 
@@ -50,8 +56,12 @@ whole matrix.
   values the weight decodes to**.
 - **At the pack.** An op computes in FP32 `Dst` and rounds once, to its result's format. Narrow types are not replayed
   op by op: compute in F32 and round where a consumer needs the narrow type. `burn_tt::{rms_norm_as, silu_mul_as,
-  matmul_as, matmul_wide}` are the ops whose result dtype is named.
-- **Everywhere else, widened first.** An op that is not a product reads a packed tensor through a widened copy.
+  matmul_as, matmul_wide}` are the ops whose result dtype is named. `matmul_stored` names the result's **storage**: a
+  logical F32 tensor held in BFP8, for values that are moved more than they are read, such as a shard's part of a sum. A
+  product streamed over its weight packs it as it is made (`packs_bfp8` says from how many rows); any other makes F32
+  and converts it.
+- **Everywhere else, widened first.** An op that is not a product reads a packed tensor through a widened copy. The
+  exceptions are `sum_norm_add` and `grouped_filter`, which read two BFP8 parts where they lie.
 
 A packed weight is read in place only where it is a plain matrix: not a transposed view, not a slice, no batch
 dimension. Otherwise it is widened at every call, which is slow and says nothing. So store the transpose
@@ -66,6 +76,7 @@ What storage a result has:
 | unary, or with a scalar | the input's |
 | binary, matmul of two packed operands | the higher precision: F32, BF16, BFP8, BFP4, BFP2 |
 | an F32 `A` by a packed weight | F32 |
+| `matmul_stored` | the format asked for |
 | reductions, softmax, attention, pooling, selects and gathers | F32 |
 | views that keep groups of 16 columns whole | the same storage, shared |
 | rearrangements that make new groups | F32, exact; cast again to compress |
@@ -124,6 +135,12 @@ let check = quant::apply(model_on_flex, &plan, &quant::Emulated);    // Emulated
 - Most models wrap this in `for_inference(numerics, ..)`, which also fuses projections, sets the activations' and the
   cache's dtype and records the contract. `WeightOptions` has the opt-outs: `mlp_bfp4`, `f32_activations`,
   `f32_kv_cache`, `untied_head`.
+- A checkpoint made by [`tt-quant`](../../crates/tt-quant/README.md) names each matrix's format itself:
+  `for_inference_as(numerics, options, &QuantManifest::read(dir)?.plan())`. Its values already lie on those formats' grids,
+  so packing them loses nothing. Packing any other weight to BFP4 or BFP2 **truncates** its magnitudes to 3 bits or 1.
+  BFP4 is a choice for each matrix, not for a model: on SmolLM2-1.7B a quarter of them pass the contract's floors and all
+  of them do not. Its attention inputs (`q`, `k`, `v`) are the most sensitive, `o` and the MLP's `down` the least. BFP2 cost it
+  about 20 times what BFP4 does and has not been usable.
 - Small tensors that decide something (a router, norms' scales, sinks) stay F32.
 - Compute in F32. `Precision::Bf16`, a whole model in the BF16 dtype, replays Burn's rounding at every op: slower than
   F32 with packed weights, and less accurate.
@@ -176,8 +193,8 @@ On the card the packer lays rows out (`DenseBuild::Packer`). ttsim refuses that 
 
 ## Formats the card has and nothing stores
 
-What the unpacker reads besides the formats above. The codes of FP8 and the integers are gated on ttsim only
-(`step473_eight_bit_formats`): run it on a card before building on them.
+What the unpacker reads besides the formats above. The codes of FP8 and the integers are gated
+by `step473_eight_bit_formats`, on ttsim and on a card.
 
 | Format | Code | What it is | Standing |
 |---|--:|---|---|
@@ -197,7 +214,8 @@ FP16 is a checkpoint's format and a dtype, not a weight storage: BF16 takes the 
 | Topic | Gates |
 |---|---|
 | BFP images, storage, Burn rules | `step92_bfp_formats`, `step94_bfp_storage`, `step95_burn_bfp`, `step96_mixed_bfp_mnist` |
-| FP8, INT8, UINT8, INT16 into `Src` | `step473_eight_bit_formats` (ttsim) |
+| FP8, INT8, UINT8, INT16 into `Src` | `step473_eight_bit_formats` |
+| BFP8 results of a product, BFP8 parts of a sum | `step445_weight_stream`, `step399_sum_norm_add` |
 | BF16 weights | `step232_mixed_src_formats`, `step233_bf16_weight_products`, `step234_bf16_weight_storage` |
 | BFP weights | `step239_packed_weight_products`, `step240_bfp_weight_storage` |
 | Every pair of formats | `step241_one_matmul_builder` |

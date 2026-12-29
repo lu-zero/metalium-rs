@@ -537,34 +537,20 @@ pub(crate) fn compress(
         cols: input.cols,
         placement: alloc.alloc_slots(input.placement.tiles(), TILE_SLOT)?,
     };
-    let built = (|| {
-        if narrowing != Narrowing::Integer {
-            let jobs = jobs(&input.placement, &output.placement, Mode::Narrow(narrowing))?;
-            return Ok((jobs, None));
-        }
-        let staged = DramTensor::alloc(alloc, input.rows, input.cols)?;
-        staged.set_pad(Pad::Undefined);
-        let built = jobs(&input.placement, &staged.placement, Mode::Narrow(narrowing)).and_then(
-            |mut jobs| {
-                jobs.extend(compact_jobs(&staged.placement, &output.placement)?);
-                Ok(jobs)
-            },
-        );
-        match built {
-            Ok(jobs) => Ok((jobs, Some(staged))),
-            Err(error) => {
-                alloc.free(&staged.placement);
-                Err(error)
-            }
-        }
-    })();
-    match built {
-        Ok((jobs, staged)) => Ok((output, jobs, staged)),
-        Err(error) => {
-            alloc.free(&output.placement);
-            Err(error)
-        }
+    if narrowing != Narrowing::Integer {
+        let jobs = jobs(&input.placement, &output.placement, Mode::Narrow(narrowing))?;
+        return Ok((output, jobs, None));
     }
+    let staged = DramTensor::alloc(alloc, input.rows, input.cols)?;
+    staged.set_pad(Pad::Undefined);
+    // A tile's two stages are one job. Nothing orders an op's jobs across units, so a second stage
+    // in a job of its own read the staged tile before the first had written it.
+    let mut jobs = jobs(&input.placement, &staged.placement, Mode::Narrow(narrowing))?;
+    let compact = compact_jobs(&staged.placement, &output.placement)?;
+    for (job, compact) in jobs.iter_mut().zip(compact) {
+        job.extend(compact);
+    }
+    Ok((output, jobs, Some(staged)))
 }
 
 pub(crate) fn expand(
@@ -573,13 +559,7 @@ pub(crate) fn expand(
     widening: Widening,
 ) -> Result<Work> {
     let out = DramTensor::alloc(alloc, input.rows, input.cols)?;
-    let jobs = match jobs(&input.placement, &out.placement, Mode::Widen(widening)) {
-        Ok(jobs) => jobs,
-        Err(error) => {
-            alloc.free(&out.placement);
-            return Err(error);
-        }
-    };
+    let jobs = jobs(&input.placement, &out.placement, Mode::Widen(widening))?;
     out.set_pad(Pad::Undefined);
     let desc = crate::graph::OpDesc::placed("fp16 widen", [&input.placement], [&out.placement]);
     Ok(Work { out, jobs, desc })
@@ -617,10 +597,7 @@ impl<T: Transport> crate::session::Session<T> {
             // Freed after the jobs that read it; the scheduler defers the free.
             let _ = self.free(staged);
         }
-        if let Err(error) = submitted {
-            self.dram_alloc()?.free(&out.placement);
-            return Err(error);
-        }
+        submitted?;
         Ok(out)
     }
 
@@ -637,10 +614,7 @@ impl<T: Transport> crate::session::Session<T> {
         widening: Widening,
     ) -> Result<DramTensor> {
         let Work { out, jobs, desc } = expand(self.dram_alloc()?, input, widening)?;
-        if let Err(error) = self.submit_jobs(jobs, desc, RESET_BUDGET) {
-            self.dram_alloc()?.free(&out.placement);
-            return Err(error);
-        }
+        self.submit_jobs(jobs, desc, RESET_BUDGET)?;
         Ok(out)
     }
 

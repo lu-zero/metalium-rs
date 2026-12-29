@@ -24,10 +24,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The version `rust-toolchain.toml` pins, with the targets and components it lists.
       - name: Install toolchain
-        run: |
-          rustup show active-toolchain
-          rustup component add clippy rustfmt
+        run: rustup toolchain install --no-self-update
 
       - uses: Swatinem/rust-cache@v2
 
@@ -44,11 +43,14 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
-      - name: Simulator binding stays out of shippable crates
+      - name: Dev-only dependencies and features stay out of shippable crates
         run: cargo xtask check-no-sim-in-ship
 
       - name: Burn backend is independent of Flex
         run: cargo xtask check-no-flex-in-backend
+
+      - name: Quality ceilings and document references
+        run: cargo xtask check-quality
 
       - name: Generated config table is current
         run: cargo xtask gen-cfg --check
@@ -69,10 +71,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install toolchain
-        run: |
-          rustup show active-toolchain
-          rustup target add riscv32im-unknown-none-elf
-          rustup component add clippy llvm-tools
+        run: rustup toolchain install --no-self-update
 
       - uses: Swatinem/rust-cache@v2
 
@@ -80,10 +79,17 @@ jobs:
       - name: Clippy (firmware)
         run: cargo clippy --manifest-path crates/tt-firmware/Cargo.toml --target riscv32im-unknown-none-elf --bins --lib -- -D warnings
 
+      - name: Clippy (firmware, profile build)
+        run: cargo clippy --manifest-path crates/tt-firmware/Cargo.toml --target riscv32im-unknown-none-elf --bins --lib --features profile -- -D warnings
+
       # Building tt-firmware-images runs its build.rs, which verifies that all
       # compiled firmware binaries obey the Blackhole instruction blacklist.
       - name: Instruction set blacklist gate
         run: cargo check -p tt-firmware-images
+
+      # Links every shipped feature set: an image that outgrows its slot fails here.
+      - name: Firmware sizes
+        run: cargo xtask fw-size
 
   lint-and-silicon:
     name: Lints & Silicon compilation
@@ -100,10 +106,7 @@ jobs:
           df -h /
 
       - name: Install toolchain
-        run: |
-          rustup show active-toolchain
-          rustup target add riscv32im-unknown-none-elf
-          rustup component add clippy llvm-tools
+        run: rustup toolchain install --no-self-update
 
       - uses: Swatinem/rust-cache@v2
 
@@ -159,10 +162,7 @@ jobs:
           df -h /
 
       - name: Install toolchain
-        run: |
-          rustup show active-toolchain
-          rustup target add riscv32im-unknown-none-elf
-          rustup component add llvm-tools
+        run: rustup toolchain install --no-self-update
 
       - uses: Swatinem/rust-cache@v2
 
@@ -192,10 +192,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install toolchain
-        run: |
-          rustup show active-toolchain
-          rustup target add riscv32im-unknown-none-elf
-          rustup component add llvm-tools
+        run: rustup toolchain install --no-self-update
 
       - uses: Swatinem/rust-cache@v2
 
@@ -239,10 +236,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install toolchain
-        run: |
-          rustup show active-toolchain
-          rustup target add riscv32im-unknown-none-elf
-          rustup component add llvm-tools
+        run: rustup toolchain install --no-self-update
 
       - uses: Swatinem/rust-cache@v2
 

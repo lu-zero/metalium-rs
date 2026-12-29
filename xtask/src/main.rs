@@ -24,6 +24,7 @@ mod plan;
 mod plan_score;
 mod profile;
 mod profile_diff;
+mod quality;
 mod ship;
 mod silicon;
 mod spec;
@@ -37,6 +38,7 @@ fn main() -> ExitCode {
         Some("fetch-ttsim") => fetch::fetch_ttsim(args.any(|a| a == "--force")),
         Some("check-no-sim-in-ship") => ship::check_no_sim_in_ship(),
         Some("check-no-flex-in-backend") => ship::check_no_flex_in_backend(),
+        Some("check-quality") => quality::run(args),
         Some("gen-cfg") => gen_cfg::gen_cfg(args.any(|a| a == "--check")),
         Some("fetch-spec") => fetch::fetch_spec(args.any(|a| a == "--force")),
         Some("fetch-kmd") => fetch::fetch_kmd(args.any(|a| a == "--force")),
@@ -129,6 +131,11 @@ tasks:
                           without generating anything
   check-no-flex-in-backend assert burn-tt has no Flex dependency, including tests
   check-no-sim-in-ship    assert tt-ttsim is absent from shippable dependency graphs
+  check-quality [--tighten | --list [<crate>]...]
+                          each crate's lint allowances, environment reads, panics,
+                          undocumented unsafe and file lengths against the ceilings in
+                          xtask/quality-ratchet.toml, and dead references in the
+                          documentation; `cargo xtask check-quality --help`
   silicon [options]       run the silicon suite one test per process, with an
                           fsync'd log; `cargo xtask silicon --help` for options
   conformance [options]   Burn's own backend tests against burn-tt on the simulator,

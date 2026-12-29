@@ -65,7 +65,7 @@ Fill out and obtain approval before implementing a Regime 3 vertical slice:
 - **L2 (`tt-kernels` graph, residency, barriers, channels):**
   - <L1 lifetimes (`l1::Requirements`), global barriers vs. local semaphores, fusion boundary contract>
 - **L3 (`tt-kernels::session`, `tt-isa`, `tt-firmware`):**
-  - <`mover.rs` record/indirection, `.ttinsn`, `eth_e1.rs`, `program_cache.rs` impact>
+  - <`mover/records.rs` record/indirection, `.ttinsn`, `eth_e1.rs`, `program_cache.rs` impact>
 
 #### Vertical-Slice Scope & Structural Gates
 - **Micro-Harness / Representative Block:** <exact test or single block>
@@ -105,4 +105,3 @@ Every vertical slice must clear all six checks before full-model cutover:
 - [ ] **Numerics & Determinism:** Passes conformance / oracle gate under the declared contract (ADRs 0005, 0006, 0008), including multi-step drift check if touching recurrent/KV/looped state.
 - [ ] **Cross-Regime Non-Regression:** Prefill, batched decode, and single-op microbenchmarks stay within `≤ 0.5%` of baseline.
 - [ ] **L0 Fusion Overhead & Conformance:** Host-side `burn-tt::fusion` DAG/key-hashing time stays negligible on steady-state trace replay; cluster shapes don't explode `program_cache.rs`; and `burn-tt-conformance` fusion suites (`expected-failures-fusion*.toml`) stay green with zero new regressions.
-

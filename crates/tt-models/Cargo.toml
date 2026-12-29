@@ -11,10 +11,19 @@ publish = false
 # `cargo test --workspace` passes on a checkout that has not fetched 340 MB of checkpoints.
 [features]
 weights = []
+# burn-flex outside the tests, for `glimmer-acceptance`, which runs on it. The library never names Flex, so a crate
+# that depends on this one (`tt-serve`) does not build it.
+oracle = ["dep:burn-flex"]
 
 [lib]
 name = "tt_models"
 path = "src/lib.rs"
+
+# How many tokens a round Glimmer's draft gets accepted (crates/tt-models/src/glimmer/README.md).
+[[bin]]
+name = "glimmer-acceptance"
+path = "src/bin/glimmer_acceptance.rs"
+required-features = ["oracle"]
 
 [dependencies]
 burn.workspace = true
@@ -22,20 +31,30 @@ burn-store.workspace = true
 burn-tt.workspace = true
 # The BFP decoders the device's unpacker is modelled by, for the host reference of a quantised model.
 tt-isa.workspace = true
-# The host reference every model is checked against; this crate is dev-only
-# (`xtask/src/ship.rs`), so Flex never reaches a shipped dependency graph.
-burn-flex.workspace = true
+# Only for the `oracle` feature; the tests take it below.
+burn-flex = { workspace = true, optional = true }
 
 # Inkling 2 Mini's experts stay packed in the memory-mapped checkpoint (98 GB as F32) and are
 # dequantised when routed to (`inkling::ExpertBank`); rayon dequantises a layer's experts at once.
-memmap2 = "0.9"
+memmap2.workspace = true
 # `mincore` and `posix_fadvise` for the n-gram table's cold-lookup probe (`NgramRows::probe_evict`).
 libc.workspace = true
-safetensors = "0.7"
-rayon = "1.12"
+safetensors.workspace = true
+rayon.workspace = true
+# A quantized checkpoint's formats (`quant::QuantManifest`).
+# The transcripts `glimmer-acceptance` reads.
+serde = { workspace = true, features = ["std"] }
+serde_json.workspace = true
 
 # Decodes the pinned JPEG test inputs (`cargo xtask fetch-weights` also fetches them). Dev-only
 # like the rest of the crate; the workspace's `image` carries no codecs, so this adds one.
 [dependencies.image]
 workspace = true
 features = ["jpeg"]
+
+[dev-dependencies]
+# The host reference every model is checked against.
+burn-flex.workspace = true
+
+[lints]
+workspace = true

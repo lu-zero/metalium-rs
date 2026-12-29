@@ -37,6 +37,24 @@ name = "dm_b_probe"
 path = "src/bin/dm_b_probe.rs"
 required-features = ["profile"]
 
+# The host workspace's `[workspace.lints]`, which this workspace cannot inherit: change both.
+[lints.rust]
+# Raise once `mover.rs`, `lib.rs` and `ttinsn_t1.rs` put their accesses in `unsafe` blocks.
+unsafe_op_in_unsafe_fn = "allow"
+explicit_outlives_requirements = "warn"
+unused_extern_crates = "warn"
+# Raise once `lib.rs` writes `PanicInfo<'_>`.
+elided_lifetimes_in_paths = "allow"
+
+[lints.clippy]
+mut_from_ref = "deny"
+dbg_macro = "deny"
+large_enum_variant = "warn"
+todo = "warn"
+unimplemented = "warn"
+# Raise once every `unsafe` block and `unsafe impl` has its `// SAFETY:` comment.
+undocumented_unsafe_blocks = "allow"
+
 [dependencies]
 tt-isa = { path = "../tt-isa" }
 

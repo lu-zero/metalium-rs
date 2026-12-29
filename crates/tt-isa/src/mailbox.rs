@@ -172,7 +172,7 @@ pub const PUSH_WORDS: u64 = MAILBOX_BASE + 0x88;
 /// input wait, T2's output reserve; 0 for the math role), as [`PUSH_CYCLES`].
 pub const WAIT_CYCLES: u64 = MAILBOX_BASE + 0x8C;
 /// Wall-clock cycles the last streamed run spent retiring its batches with the other two roles
-/// (the runner's lockstep `retire_batch`), as [`PUSH_CYCLES`]: what a batch costs for the roles
+/// (the runner's `Turns::meet`), as [`PUSH_CYCLES`]: what a batch costs for the roles
 /// sharing configuration and semaphores.
 pub const RETIRE_CYCLES: u64 = MAILBOX_BASE + 0x90;
 /// A role's run totals, in order from [`PUSH_CYCLES`]: push, drain, words, wait, retire

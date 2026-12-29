@@ -9,8 +9,12 @@ reuses the DeltaNet.
   of 248,320, the head tied to it. Trained for 262,144 positions.
 - **Checkpoint:** `Qwen/Qwen3.5-4B`, BF16, two shards, 9.3 GB: `cargo xtask fetch-weights --model qwen3.5-4b`. The
   vision tower and the multi-token-prediction layer are left in the files, by name.
-- **Code:** [`../qwen35.rs`](../qwen35.rs) (both layer kinds, `HybridCache`), [`../short_conv.rs`](../short_conv.rs)
-  (the causal convolution and its carried inputs), [`../rope.rs`](../rope.rs).
+- **Code:** [`../qwen35.rs`](../qwen35.rs) (`Qwen35` and its eager pass), [`config.rs`](config.rs),
+  [`attention.rs`](attention.rs) and [`delta_net.rs`](delta_net.rs) (the two layer kinds),
+  [`delta_rule.rs`](delta_rule.rs) (the delta rule composed, by the token and by blocks), [`layer.rs`](layer.rs),
+  [`norm.rs`](norm.rs), [`projection.rs`](projection.rs), [`loader.rs`](loader.rs),
+  [`hybrid_cache.rs`](hybrid_cache.rs) (`HybridCache`) and [`fixed.rs`](fixed.rs) (the passes traces capture);
+  [`../short_conv.rs`](../short_conv.rs) (the causal convolution and its carried inputs), [`../rope.rs`](../rope.rs).
 
 ## Use
 
@@ -55,7 +59,7 @@ cargo xtask silicon --release --device 0 --filter step263_qwen35_traced
 cargo xtask bench --release --device 0 --filter silicon_bench_models::qwen35_traced_generation
 ```
 
-These gates are not in the smoke run: run them when `qwen35.rs` or an op it uses changes.
+These gates are not in the smoke run: run them when `qwen35.rs`, a file of this folder or an op they use changes.
 
 **Performance:** 26.6 ms a decode step on one card, performance contract
 ([scoreboard](../../../../docs/learnings/performance-scoreboard.md)).

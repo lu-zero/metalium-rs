@@ -19,21 +19,23 @@ use crate::{TtBackend, TtTensor};
 
 pub use tt_kernels::block_cache::blocks_fit;
 
-fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+pub(super) fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
     (Box::new(x) as Box<dyn Any>)
         .downcast::<T>()
         .ok()
         .map(|b| *b)
 }
 
-fn float<B: Backend, const D: usize>(x: Tensor<B, D>) -> Option<B::FloatTensorPrimitive> {
+pub(super) fn float<B: Backend, const D: usize>(
+    x: Tensor<B, D>,
+) -> Option<B::FloatTensorPrimitive> {
     match x.into_primitive() {
         TensorPrimitive::Float(x) => Some(x),
         _ => None,
     }
 }
 
-fn is<B: Backend, C: Backend>() -> bool {
+pub(super) fn is<B: Backend, C: Backend>() -> bool {
     TypeId::of::<B>() == TypeId::of::<C>()
 }
 

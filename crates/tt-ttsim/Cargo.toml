@@ -10,9 +10,9 @@ description = "Safe wrapper over libttsim.so, implementing tt-device's Transport
 tt-ttsim-sys.workspace = true
 tt-device.workspace = true
 tt-isa.workspace = true
-libc = "0.2"
+libc.workspace = true
 # `fork_scope` gives each child a rayon pool of its own (burn-flex runs on rayon).
-rayon = "1.12"
+rayon.workspace = true
 
-[dev-dependencies]
-tt-ttsim-sys.workspace = true
+[lints]
+workspace = true

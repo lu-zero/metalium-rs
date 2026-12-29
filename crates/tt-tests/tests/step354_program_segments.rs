@@ -175,12 +175,14 @@ fn program_bytes<T: tt_device::Transport>(s: &mut Session<T>, ops: Ops<T>) -> u6
 
 /// What a run of [`segmented`] saw: each replay's outputs against the eager ones, in order
 /// (segmented, fitting, segmented, per input), the eager ops' again after the last, and the
-/// segmented trace's copies and their bytes.
+/// segmented trace's copies and their bytes, and the replays that called its stored list of its
+/// first programs' copies.
 struct Run {
     same: Vec<bool>,
     eager_after: bool,
     copies: u32,
     copy_bytes: u64,
+    stored: u64,
 }
 
 /// The cache cut to two thirds of the segmented trace's programs; both traces captured; each
@@ -227,6 +229,7 @@ fn segmented<T: tt_device::Transport>(s: &mut Session<T>) -> Run {
     );
     assert_eq!(fb.stream_restores, 0, "the trace that fits copies nothing");
     let mut same = Vec::new();
+    let stored = s.stored_restores();
     for (i, &seed) in seeds.iter().enumerate() {
         let x = s.upload(&values(seed, N), 1, N).unwrap();
         s.copy_into(&x, &xa).unwrap();
@@ -238,6 +241,7 @@ fn segmented<T: tt_device::Transport>(s: &mut Session<T>) -> Run {
         s.replay(a).unwrap();
         same.push(outputs(s, &ya) == want[i].0);
     }
+    let stored = s.stored_restores() - stored;
     // The eager ops after the last replay place their programs by the model the replays left.
     let x = s.upload(&values(seeds[0], N), 1, N).unwrap();
     let y = ops_a(s, &x);
@@ -249,6 +253,7 @@ fn segmented<T: tt_device::Transport>(s: &mut Session<T>) -> Run {
         eager_after,
         copies: fa.stream_restores,
         copy_bytes: fa.stream_restore_bytes,
+        stored,
     }
 }
 
@@ -258,6 +263,9 @@ fn a_trace_whose_programs_outgrow_the_cache_replays_as_the_eager_ops() {
         assert!(s.program_segments(), "program segments are the default");
         let run = segmented(s);
         assert!(run.copies > 0, "the trace copied no program");
+        // Every replay of the segmented trace, on its one unit: straight after itself, and after
+        // the other trace.
+        assert_eq!(run.stored, 6, "replays that called the stored copies");
         assert!(
             run.same.iter().all(|&x| x),
             "replays against eager: {:?}",
@@ -558,6 +566,7 @@ fn the_host_restores_the_first_segment_with_mover_restores_off() {
         s.set_mover_restore(false);
         let run = segmented(s);
         assert!(run.copies > 0, "the trace copied no program");
+        assert_eq!(run.stored, 0, "no copies are stored");
         assert!(
             run.same.iter().all(|&x| x),
             "replays against eager: {:?}",

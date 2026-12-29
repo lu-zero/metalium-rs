@@ -7,9 +7,18 @@
 //! which OpenAI's servers run and Codex declares unasked, is not declared to the model. What else
 //! would change the reply is refused by name.
 
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::response::sse::Event as SseEvent;
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
 use super::reply::{lines, not_shown, prompt_ids, sealed, unsealed};
 use super::reply::{Change, End, Part, Protocol, Used};
-use super::*;
+use super::request::{json_format, parse, tool_choice, Body, Common, Settings};
+use super::{reply, response_id, unix_now, ApiError, AppState};
 use crate::stuck::circle;
 
 #[derive(Deserialize)]
@@ -522,6 +531,7 @@ impl Protocol for Responses {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::ToolCall;
 
     fn request(extra: Value) -> Request {
         let mut r = json!({"model": "m", "input": []});

@@ -34,6 +34,8 @@ Cargo settings removed, then extracts and disassembles each image with `llvm-obj
 
 - **The instruction check is a correctness gate.** These cores have no illegal-instruction trap, so `build.rs` fails on
   anything they lack or get wrong: compressed instructions, `lr` and `sc`, every floating-point instruction, `fence.i`,
-  `pause` and unlisted `fence` orderings, data directives in code, and whatever the disassembler cannot decode.
+  `pause` and unlisted `fence` orderings, `ebreak`, `ecall` and `unimp` (none of them ends a program here), data directives
+  in code, and whatever the disassembler cannot decode. No image contains `ebreak`, `ecall` or `unimp` to show they are
+  caught, so each build first runs the check on their encodings (`check_the_gate`).
 - The check cannot see code written at run time. `tt_isa::ttinsn::validate` is the gate for that.
 - Rebuilds follow each source file of `tt-firmware` and `tt-isa`. A firmware edit that does not rebuild is a bug here.

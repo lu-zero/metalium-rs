@@ -99,7 +99,7 @@ pub mod flag {
     /// previous request left it.
     pub const PARTIAL: u32 = 1 << 4;
     /// Use request initiator 1 (`NIU_BASE + 0x800`, `initiator::STRIDE`) instead
-    /// of initiator 0: where the mover's fast read path keeps its own registers.
+    /// of initiator 0: where `noc::issue_read` keeps its own registers.
     pub const INITIATOR_1: u32 = 1 << 5;
 }
 

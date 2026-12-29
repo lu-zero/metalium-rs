@@ -8,3 +8,6 @@ description = "Host-side Blackhole device access: transport abstraction, TLB win
 
 [dependencies]
 tt-isa.workspace = true
+
+[lints]
+workspace = true

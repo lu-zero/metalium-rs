@@ -32,11 +32,28 @@ impl Region {
     }
 }
 
-/// The five baby RISC-V images, from B's hardwired reset PC 0 to the end of
+/// RISCV B's hardwired reset PC: one jump, over [`ARC_COUNTER`] to its image's own start.
+pub const B_RESET: Region = Region {
+    name: "RISCV B's reset vector",
+    base: 0,
+    end: 0x10,
+};
+
+/// Where the ARC firmware (bundle 19.3.0 on) counts its throttle changes, on every Tensix tile and
+/// at any time: a 32-bit word at `0x10`, odd while kernels are asked to slow down
+/// (`TensixTile/L1.md`, "Addresses written by firmware"). Nothing of ours is read
+/// or run from here; B's image loads `nop`s over it.
+pub const ARC_COUNTER: Region = Region {
+    name: "ARC firmware's counter",
+    base: 0x10,
+    end: 0x20,
+};
+
+/// The five baby RISC-V images, from B's own start ([`B_RESET`] jumps to it) to the end of
 /// NC's slot (which holds only the jump to NC's mover image, `dm::nc::stub`).
 pub const IMAGES: Region = Region {
     name: "firmware images",
-    base: 0,
+    base: ARC_COUNTER.end,
     end: roles::BASE[2] + roles::SLOT,
 };
 
@@ -160,7 +177,9 @@ pub const NC_IMAGE: Region = Region {
 
 /// Every region, in address order. The sliver between [`MOVER`] and
 /// [`NC_IMAGE`] is unused.
-pub const REGIONS: [Region; 9] = [
+pub const REGIONS: [Region; 11] = [
+    B_RESET,
+    ARC_COUNTER,
     IMAGES,
     MOVER,
     NC_IMAGE,
@@ -301,7 +320,7 @@ mod tests {
         assert_eq!(CAPTURE_ONLY.len(), 0x1_6000);
         // Overlapping regions are refused.
         let mut bad = REGIONS;
-        bad[2].base = MOVER.base;
+        bad[4].base = MOVER.base;
         assert!(!ordered(&bad));
     }
 

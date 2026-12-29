@@ -134,7 +134,7 @@ the number of tests that ran, not only the list of filters.
 
 - `cargo xtask conformance --release --update` drops the entries that pass, in the list of the lane it ran. **Re-read
   every surviving reason:** a group whose cause changed is now described wrongly.
-- Add the gate, and the conformance modules that are now clean, to `SMOKE` in `xtask/src/silicon.rs`. A filter that
+- Add the gate, and the conformance modules that are now clean, to `SMOKE` in `xtask/src/silicon/smoke.rs`. A filter that
   matches nothing fails the run, so a renamed test cannot go quiet.
 - Update the family's row in [burn-op-notes.md](burn-op-notes.md): the contract, the limit, the gate. Run
   `cargo xtask burn-coverage`.

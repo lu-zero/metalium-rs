@@ -90,7 +90,7 @@ What each lane lists. Only `--exact` lists an unsupported operation.
 - **The three `bug` entries** are a `todo!()` in burn-fusion 0.21 for Bool scalars. The tests pass on `TtBackend`.
 
 `cargo xtask silicon --smoke` also runs some of the modules that have no listed test (`SMOKE` in
-`xtask/src/silicon.rs`).
+`xtask/src/silicon/smoke.rs`).
 
 ## A test or a defect
 

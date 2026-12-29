@@ -186,7 +186,7 @@ fn burn_storage_of_a_host_tensor_is_packed_on_the_host() {
                 S::Bfp4 => BfpFormat::Bfp4,
                 _ => BfpFormat::Bfp2,
             };
-            let image = tt_isa::format::TileFormat::new(format.l1_format()).tile_bytes() - 16;
+            let image = tt_isa::format::TileFormat::new(format.l1_format()).data_bytes();
             let tiles = rows.div_ceil(32) * cols.div_ceil(32);
             assert_eq!(moved, (tiles * image) as u64, "{f:?}: bytes uploaded");
             assert!(moved < (rows * cols * 4) as u64, "{f:?}");

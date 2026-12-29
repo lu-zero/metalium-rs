@@ -14,16 +14,30 @@
 //! of them can change a graph or how it is planned; the name is the caller's
 //! (`Session::keep_plan_as`), with the session's settings that plan alike graphs differently. Only
 //! plans a caller names are kept: a gate that captures under a key of its own finds nothing here.
+//!
+//! A build's folder is of no use to the next build, so the folders no process has opened for a while are
+//! removed ([`LIMIT`]), by the first store a process opens. One that goes while a process still uses it is
+//! made again, and its plans with it.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
+use crate::cache::{Entry, Limit};
 use crate::codec::{sum, Reader, Writer};
 use crate::residency::{Applied, Graph, Held, Op, Period, Place, Plan, Reason, Tensor, Use};
 
 /// The format of a plan file: raise it whenever its bytes, or what they mean, change.
 pub const PLANS_VERSION: u32 = 2;
+
+/// The folders kept: about 14 MB each for a large model's builds.
+const LIMIT: Limit = Limit {
+    age: Duration::from_secs(14 * 86_400),
+    bytes: 2_000_000_000,
+};
+/// A folder used within it stays whatever the limit: its build may be running.
+const IN_USE: Duration = Duration::from_secs(3_600);
 
 const MAGIC: &[u8; 8] = b"ttplan\0\x01";
 
@@ -48,9 +62,21 @@ impl PlanStore {
 
     /// The store of builds of `fingerprint`, or `None` with caches off.
     pub fn of(fingerprint: crate::cache::Fingerprint) -> Option<Self> {
-        Some(Self::new(
-            crate::cache::root()?.join("plans").join(fingerprint.hex()),
-        ))
+        let all = crate::cache::root()?.join("plans");
+        let store = Self::new(all.join(fingerprint.hex()));
+        crate::cache::used_now(&store.dir);
+        static PRUNED: std::sync::Once = std::sync::Once::new();
+        PRUNED.call_once(|| {
+            let (folders, bytes) = remove_old(&all, LIMIT, SystemTime::now());
+            if folders > 0 {
+                eprintln!(
+                    "tt-kernels: {folders} old folders of residency plans removed from {}: {:.2} GB",
+                    all.display(),
+                    bytes as f64 / 1e9
+                );
+            }
+        });
+        Some(store)
     }
 
     pub fn dir(&self) -> &Path {
@@ -115,6 +141,44 @@ impl PlanStore {
             });
         }
     }
+}
+
+/// Remove from `all` the builds' folders past `limit`, and say how many went and their bytes. Only a folder
+/// with a build's name goes, and of it only a store's files: one that holds anything else stays, with that.
+fn remove_old(all: &Path, limit: Limit, now: SystemTime) -> (usize, u64) {
+    let ours = |p: &Path| {
+        let kind = p.extension().and_then(|e| e.to_str());
+        matches!(kind, Some("plan" | "none" | "tmp"))
+    };
+    let files = |dir: &Path| -> Vec<(PathBuf, std::fs::Metadata)> {
+        let read = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        read.filter_map(|e| Some((e.path(), e.metadata().ok()?)))
+            .collect()
+    };
+    let mut entries = Vec::new();
+    for (path, meta) in files(all) {
+        let name = path.file_name().and_then(|n| n.to_str());
+        // A link's own kind, not what it leads to.
+        if !meta.is_dir() || !name.is_some_and(crate::cache::is_entry) {
+            continue;
+        }
+        let Ok(used) = meta.modified() else { continue };
+        if now.duration_since(used).unwrap_or_default() < IN_USE {
+            continue;
+        }
+        let bytes = files(&path).iter().map(|f| f.1.len()).sum();
+        entries.push(Entry { path, used, bytes });
+    }
+    let (mut folders, mut bytes) = (0, 0);
+    for e in crate::cache::prune(entries, limit, 0, now) {
+        for (f, _) in files(&e.path).into_iter().filter(|(p, _)| ours(p)) {
+            let _ = std::fs::remove_file(f);
+        }
+        if std::fs::remove_dir(&e.path).is_ok() {
+            (folders, bytes) = (folders + 1, bytes + e.bytes);
+        }
+    }
+    (folders, bytes)
 }
 
 const REASONS: [Reason; 9] = [
@@ -457,5 +521,54 @@ mod tests {
             "nothing beside"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn old_builds_folders_are_removed_and_nothing_else() {
+        let all = std::env::temp_dir().join(format!("tt-plan-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&all);
+        let now = SystemTime::now();
+        let folder = |name: &str, hours: u64, files: &[&str]| {
+            let dir = all.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            for f in files {
+                std::fs::write(dir.join(f), [0; 100]).unwrap();
+            }
+            let used = now - Duration::from_secs(hours * 3_600);
+            std::fs::File::open(&dir)
+                .unwrap()
+                .set_modified(used)
+                .unwrap();
+        };
+        let name = |c: char| String::from(c).repeat(16);
+        let build = ["x.plan", "y.none", "z.12.tmp"];
+        folder(&name('a'), 24 * 15, &build);
+        folder(&name('b'), 24 * 3, &build);
+        folder(&name('c'), 24 * 2, &build);
+        folder(&name('d'), 0, &build);
+        folder(&name('e'), 24 * 99, &["x.plan", "notes.txt"]);
+        folder("mine", 24 * 99, &build);
+        let left = || {
+            let of = std::fs::read_dir(&all).unwrap().flatten();
+            let mut names: Vec<String> = of
+                .map(|e| e.file_name().to_string_lossy()[..1].into())
+                .collect();
+            names.sort();
+            names.concat()
+        };
+        let limit = |bytes| Limit { bytes, ..LIMIT };
+        assert_eq!(remove_old(&all, limit(1_000), now), (1, 300));
+        assert_eq!(
+            left(),
+            "bcdem",
+            "a is too old, and e holds what is not a store's"
+        );
+        assert!(all.join(name('e')).join("notes.txt").exists());
+        assert_eq!(remove_old(&all, limit(400), now), (1, 300));
+        assert_eq!(left(), "cdem", "the least recently used of the rest");
+        assert_eq!(remove_old(&all, limit(0), now), (1, 300));
+        assert_eq!(left(), "dem", "d is in use");
+        assert_eq!(remove_old(&all.join("none"), LIMIT, now), (0, 0));
+        std::fs::remove_dir_all(&all).unwrap();
     }
 }

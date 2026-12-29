@@ -443,3 +443,78 @@ pub fn a_traced_chain_of_gathers_replays_lagged<T: Transport>(
     }
     mesh.release(trace).unwrap();
 }
+
+/// Exchanges whose results are read the moment they are signalled, each a tensor of its own values,
+/// into tensors filled with other ones before each replay: what a link's window must wait for
+/// (`tt_isa::eth::mover::queue::WINDOW`). A transfer sent before its reads landed carries what its
+/// slot held, another tensor's; one signalled before its writes were acknowledged is read as the fill.
+/// Tensors swapped back and forth, or looked at after the replay, show neither. Seven tensors a
+/// shape, so that no slot of a window is always the same one's.
+pub fn exchanges_are_read_as_they_land<T: Transport>(
+    mesh: &mut Mesh<T>,
+    shapes: &[(usize, usize)],
+    replays: usize,
+) where
+    Session<T>: Send,
+{
+    const TENSORS: usize = 7;
+    for &(rows, cols) in shapes {
+        let of = |c: usize, i: usize| fractions((500 + 20 * c + i) as u64, rows * cols);
+        let fill: Vec<f32> = vec![-7.0; rows * cols];
+        // A card's fill, then its tensors: sent, received, and read from those received.
+        let mut held: Vec<(DramTensor, [Vec<DramTensor>; 3])> = Vec::new();
+        for c in 0..2 {
+            let s = mesh.card(c);
+            let sent = (0..TENSORS).map(|i| s.upload(&of(c, i), rows, cols).unwrap());
+            let sent = sent.collect();
+            let mut empty = || {
+                let new = |_| s.empty(rows, cols, Elem::F32).unwrap();
+                (0..TENSORS).map(new).collect::<Vec<_>>()
+            };
+            let (into, read) = (empty(), empty());
+            held.push((s.upload(&fill, rows, cols).unwrap(), [sent, into, read]));
+        }
+        mesh.sync().unwrap();
+        mesh.begin_trace().unwrap();
+        for i in 0..TENSORS {
+            let [a, b] = [0, 1].map(|c| &held[c].1);
+            mesh.exchange_into([&a[0][i], &b[0][i]], [&a[1][i], &b[1][i]])
+                .unwrap();
+            for c in 0..2 {
+                let [_, into, read] = &held[c].1;
+                mesh.card(c).copy_into(&into[i], &read[i]).unwrap();
+            }
+        }
+        let trace = mesh.end_trace().unwrap();
+        for replay in 0..replays {
+            // Before the replay on both cards, not in the trace: a card's own barriers do not order
+            // its fill with what the other card, ahead of it, has already sent.
+            for c in 0..2 {
+                let (fill, [_, into, read]) = &held[c];
+                let pairs: Vec<_> = into.iter().chain(read).map(|t| (fill, t)).collect();
+                mesh.card(c).copy_all_into(&pairs).unwrap();
+            }
+            mesh.sync().unwrap();
+            mesh.replay(&trace).unwrap();
+            mesh.sync().unwrap();
+            for c in 0..2 {
+                for (i, t) in held[c].1[2].iter().enumerate() {
+                    let got = mesh.card(c).download(t).unwrap();
+                    let want = of(1 - c, i);
+                    let wrong = got.iter().zip(&want).filter(|(g, w)| g != w).count();
+                    let filled = got.iter().filter(|&&g| g == -7.0).count();
+                    assert_eq!(
+                        wrong, 0,
+                        "[{rows}, {cols}], replay {replay}, card {c}, tensor {i}: {filled} values still the fill"
+                    );
+                }
+            }
+        }
+        mesh.release(trace).unwrap();
+        for (c, (fill, tensors)) in held.into_iter().enumerate() {
+            for t in tensors.into_iter().flatten().chain([fill]) {
+                mesh.card(c).free(t).unwrap();
+            }
+        }
+    }
+}
