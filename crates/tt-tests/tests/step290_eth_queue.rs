@@ -13,17 +13,23 @@
 //!   Tensix credit word that E1 reads over the NoC and signalled into the other
 //!   card's Tensix credit word -- the gather a trace's `CREDIT` and
 //!   `WAIT_CREDIT` entries will drive;
-//! * what the host refuses before a list is loaded.
+//! * what the host refuses before a list is loaded;
+//! * window mode (`queue::WINDOW`): several transfers under way at once, in
+//!   the order and with the signals of one at a time.
 //!
 //! The silicon twin, with timing, is `silicon_bench_eth_hop`.
 
 #![cfg(not(feature = "silicon"))]
 
 use tt_device::{tlb::WindowKind, Device, Window};
+use tt_isa::eth::mover::queue;
 use tt_isa::eth::{mover, Ethernet};
 use tt_isa::noc::niu::Niu;
 use tt_isa::noc::{Noc0, NocCoord};
-use tt_kernels::link::{Dest, Dir, Doorbell, Link, LinkError, Mover, Signal, Source, Transfer};
+use tt_kernels::link::{
+    park_quiesced, vectored_bytes, Dest, Dir, Doorbell, Entry, Link, LinkError, Mover, Piece,
+    Signal, Source, Transfer,
+};
 use tt_ttsim::{fork_scope, Simulator};
 
 type Dev<'a> = Device<tt_ttsim::LibTtsim<'a>>;
@@ -254,7 +260,6 @@ fn an_e1_ping_pong_needs_no_host_after_the_first_ring() {
 /// back where it started and every gap between the pieces untouched.
 #[test]
 fn a_ping_pong_of_strided_pieces_round_trips() {
-    use tt_kernels::link::{Entry, Piece};
     in_two_chips(|a, wa, b, wb| {
         const N: u32 = 4;
         const PIECES: u32 = 64;
@@ -638,7 +643,6 @@ fn a_reloaded_list_starts_at_its_first_entry_and_the_count_runs_on() {
 /// placed for each.
 #[test]
 fn a_vectored_entry_gathers_pieces_into_one_send_and_scatters_them() {
-    use tt_kernels::link::{Entry, Piece};
     in_two_chips(|a, wa, b, wb| {
         let (t_src, t_dst, sink) = (tensix(3, 4), tensix(6, 7), tensix(2, 3));
         let (ga, gb) = (a.dram_grid(wa).unwrap(), b.dram_grid(wb).unwrap());
@@ -736,8 +740,6 @@ fn a_vectored_entry_gathers_pieces_into_one_send_and_scatters_them() {
 /// (a mesh trace's exchanges, `docs/guide/multi-card.md`).
 #[test]
 fn a_list_of_many_pieces_runs_and_one_past_the_region_is_refused() {
-    use tt_isa::eth::mover::queue;
-    use tt_kernels::link::{Entry, Piece};
     in_two_chips(|a, wa, b, wb| {
         let sink = tensix(2, 3);
         let (ga, gb) = (a.dram_grid(wa).unwrap(), b.dram_grid(wb).unwrap());
@@ -760,19 +762,16 @@ fn a_list_of_many_pieces_runs_and_one_past_the_region_is_refused() {
         b.write_fenced(wb, sink, u64::from(CREDIT), &[0; 16])
             .unwrap();
         let mut m = Mover::start(a, wa, b, wb, link(0), tt_firmware_images::ETH_E1).unwrap();
-        // Two entries of these pieces are past the region: refused, nothing loaded.
-        let two = [
+        // Three entries of these pieces are past the region: refused, nothing loaded.
+        let three = vec![
             Entry::Pieces {
                 pieces: pieces.clone(),
                 signal: Signal::None,
-            },
-            Entry::Pieces {
-                pieces: pieces.clone(),
-                signal: Signal::None,
-            },
+            };
+            3
         ];
-        assert!(!queue::fits(2, 2 * N as u32));
-        let refused = m.load_entries(a, wa, Dir::AToB, Doorbell::Ready, &two, 0);
+        assert!(!queue::fits(3, 3 * N as u32));
+        let refused = m.load_entries(a, wa, Dir::AToB, Doorbell::Ready, &three, 0);
         assert!(
             matches!(&refused, Err(LinkError::Invalid(why)) if why.contains("descriptors")),
             "{refused:?}"
@@ -925,20 +924,23 @@ fn exchange_chain(
         Mover::state(a, wa, home.a).unwrap(),
         Mover::state(b, wb, home.b).unwrap(),
     );
-    for (who, st) in [("out sender", s_out), ("home sender", s_home)] {
+    // Each direction's sends number on from its session's random start (`Mover::start_seq`).
+    let (s0, s1) = (mo.start_seq(Dir::AToB), mh.start_seq(Dir::BToA));
+    let count = mover::seq_count;
+    for (who, st, s) in [("out sender", s_out, s0), ("home sender", s_home, s1)] {
         assert_eq!(
-            (st.error, st.issued, st.sent, st.acked),
+            (st.error, st.issued, count(s, st.sent), count(s, st.acked)),
             (0, n, n, n),
             "{len} B, {who}: {st:?}"
         );
     }
     let w = words(a, b);
-    for (who, st, word) in [
-        ("out receiver", r_out, w[1]),
-        ("home receiver", r_home, w[0]),
+    for (who, st, word, s) in [
+        ("out receiver", r_out, w[1], s0),
+        ("home receiver", r_home, w[0], s1),
     ] {
         assert_eq!(
-            (st.error, st.received, st.signalled),
+            (st.error, count(s, st.received), st.signalled),
             (0, n, n),
             "{len} B, {who}: {st:?}"
         );
@@ -1149,7 +1151,6 @@ fn the_exchange_runs_on_noc1() {
 /// refused there (an Ethernet tile's NoC #1 coordinate is not established).
 #[test]
 fn gddr_pieces_move_on_noc1() {
-    use tt_kernels::link::{Entry, Piece};
     in_two_chips(|a, wa, b, wb| {
         let sink = tensix(2, 3);
         let (ga, gb) = (a.dram_grid(wa).unwrap(), b.dram_grid(wb).unwrap());
@@ -1402,15 +1403,14 @@ fn stream_through(
 }
 
 /// A sender list several times its descriptors' region, streamed through a ring
-/// (`tt_kernels::link::QueueStream`): 3,000 entries of a prefill chunk's shape (1.2 pieces an
-/// entry, ~153 KB of descriptors against 48 KB) arrive byte for byte, each signalled once,
+/// (`tt_kernels::link::QueueStream`): 4,000 entries of a prefill chunk's shape (1.2 pieces an
+/// entry, ~205 KB of descriptors against 64 KiB) arrive byte for byte, each signalled once,
 /// whether the host refills at once or slowly enough that E1 waits at its bound, and across the
 /// count's u32 wrap (the bound held one back at 0).
 #[test]
 fn a_list_several_times_the_region_streams_through_its_ring() {
-    use tt_isa::eth::mover::queue;
     use tt_kernels::link::RingShape;
-    const N: usize = 3_000;
+    const N: usize = 4_000;
     let descriptors = N as u64 * queue::ENTRY_BYTES + (N as u64 * 6 / 5) * queue::PIECE_BYTES;
     assert!(descriptors >= 3 * (queue::DESCRIPTORS_END - queue::LIST));
     in_two_chips(|a, wa, b, wb| {
@@ -1516,7 +1516,6 @@ fn each_mutation_of_the_streams_hazard_rule_is_caught() {
 /// refused list one entry shorter is accepted from the same count.
 #[test]
 fn a_stream_ending_at_count_zero_is_refused() {
-    use tt_isa::eth::mover::queue;
     use tt_kernels::link::{Entry, RingShape};
     in_two_chips(|a, wa, b, wb| {
         let (src, dst, sink) = (tensix(3, 4), tensix(6, 7), tensix(2, 3));
@@ -1579,5 +1578,269 @@ fn a_stream_ending_at_count_zero_is_refused() {
         assert!(r.refused.is_none() && !r.stalled, "{r:?}");
         assert!(r.wrong.is_empty(), "entries short: {:?}", r.wrong);
         assert_eq!(r.signals, 9);
+    });
+}
+
+/// `n` transfers of a window's gate: transfer `i` of 1 to 90 pieces (past the 64 requests an ID
+/// has outstanding at once), its pieces' ranges on both cards and their bytes, every size a
+/// different one, none past `max`.
+#[allow(clippy::type_complexity)]
+fn window_list(
+    (a, wa): (&mut Dev<'_>, &Window),
+    (b, wb): (&mut Dev<'_>, &Window),
+    n: usize,
+    max: u32,
+    sink: NocCoord<Noc0>,
+) -> (Vec<Entry>, Vec<Vec<(tt_isa::dram::DramRange, Vec<u8>)>>) {
+    let (ga, gb) = (a.dram_grid(wa).unwrap(), b.dram_grid(wb).unwrap());
+    let (mut entries, mut wants) = (Vec::new(), Vec::new());
+    for i in 0..n {
+        let count = [1usize, 7, 90, 2, 33][i % 5];
+        // The whole of a transfer where it has one piece: its data and its piece fill a slot.
+        let len = match count {
+            1 => (max - 16) / 64 * 64,
+            _ => 64 * (1 + (i % 4) as u32),
+        };
+        let (mut pieces, mut want) = (Vec::new(), Vec::new());
+        for p in 0..count {
+            let at = 0x10_0000 + (i * 0x2_0000 + p * 0x400) as u64;
+            let from = ga.channel(((i + p) % 8) as u8).unwrap();
+            let to = gb.channel(((i + 3 * p + 1) % 8) as u8).unwrap();
+            let src = from.range(at, u64::from(len)).unwrap();
+            let dst = to.range(at + 0x400_0000, u64::from(len)).unwrap();
+            let data = pattern(len as usize, (i * 31 + p * 7) as u8);
+            a.dram_write(wa, src, &data).unwrap();
+            b.dram_write(wb, dst, &vec![0xEE; len as usize]).unwrap();
+            pieces.push(Piece {
+                src: Source::Dram(src),
+                dst: Dest::Dram(dst),
+                len,
+            });
+            want.push((dst, data));
+        }
+        assert!(vectored_bytes(&pieces) <= u64::from(max));
+        entries.push(Entry::Pieces {
+            pieces,
+            signal: Signal::Tensix(sink, CREDIT),
+        });
+        wants.push(want);
+    }
+    (entries, wants)
+}
+
+/// Whether every piece of a transfer is there (`true`), or none of it is (`false`).
+#[track_caller]
+fn landed(
+    b: &mut Dev<'_>,
+    wb: &Window,
+    i: usize,
+    want: &[(tt_isa::dram::DramRange, Vec<u8>)],
+    there: bool,
+) {
+    for (p, (dst, data)) in want.iter().enumerate() {
+        let mut got = vec![0u8; data.len()];
+        b.dram_read(wb, *dst, &mut got).unwrap();
+        match there {
+            true => assert!(&got == data, "transfer {i}, piece {p}"),
+            false => assert!(got.iter().all(|&v| v == 0xEE), "transfer {i} moved early"),
+        }
+    }
+}
+
+/// Window mode (`queue::WINDOW`), at every depth: a list several times the window arrives byte
+/// for byte; whenever the receiver has signalled `k` transfers the first `k` are whole, however
+/// many follow behind; and nothing past the doorbell or the limit moves. A second list, rung
+/// through a Tensix word, starts at its first entry.
+#[test]
+fn a_window_moves_what_may_go_in_order_and_signals_each_after_its_data() {
+    for window in [2u32, 4, 8] {
+        in_two_chips(|a, wa, b, wb| {
+            const N: usize = 23;
+            let (sink, bell) = (tensix(2, 3), tensix(5, 4));
+            b.write_fenced(wb, sink, u64::from(CREDIT), &[0; 16])
+                .unwrap();
+            a.write_fenced(wa, bell, u64::from(CREDIT), &[0; 16])
+                .unwrap();
+            let image = tt_firmware_images::ETH_E1;
+            let mut m =
+                Mover::start_one_way(a, wa, b, wb, link(0), image, Niu::Noc1, Dir::AToB, window)
+                    .unwrap();
+            let max = queue::window_slot_bytes(window);
+            assert_eq!(m.max_transfer(), max);
+            let (list, want) = window_list((a, wa), (b, wb), N, max, sink);
+            m.load_entries(a, wa, Dir::AToB, Doorbell::Ready, &list, 12)
+                .unwrap();
+            // Rung for five: five go.
+            m.ring(a, wa, Dir::AToB, 5).unwrap();
+            m.wait_word(b, wb, link(0).b, sink, u64::from(CREDIT), 5)
+                .unwrap();
+            a.tick(300_000);
+            assert_eq!(m.queue_issued(a, wa, Dir::AToB).unwrap(), 5);
+            for (i, w) in want.iter().enumerate() {
+                landed(b, wb, i, w, i < 5);
+            }
+            // Rung for all: twelve go, the limit.
+            m.ring(a, wa, Dir::AToB, N as u32).unwrap();
+            m.wait_word(b, wb, link(0).b, sink, u64::from(CREDIT), 12)
+                .unwrap();
+            a.tick(300_000);
+            assert_eq!(b.read32(wb, sink, u64::from(CREDIT)).unwrap(), 12);
+            landed(b, wb, 12, &want[12], false);
+            // The rest, looked at while they go: what is signalled is whole.
+            m.set_queue_limit(a, wa, Dir::AToB, N as u32).unwrap();
+            let mut seen = 12;
+            while seen < N {
+                let k = b.read32(wb, sink, u64::from(CREDIT)).unwrap() as usize;
+                assert!(k >= seen && k <= N, "{k} signalled after {seen}");
+                for (i, w) in want.iter().enumerate().take(k).skip(seen) {
+                    landed(b, wb, i, w, true);
+                }
+                seen = k;
+                a.tick(500);
+                assert_eq!(a.read32(wa, link(0).a.coord(), mover::ERROR).unwrap(), 0);
+                assert_eq!(b.read32(wb, link(0).b.coord(), mover::ERROR).unwrap(), 0);
+            }
+            for (i, w) in want.iter().enumerate() {
+                landed(b, wb, i, w, true);
+            }
+            // Another list, its doorbell a Tensix word that counts on from the first's.
+            m.wait_word(a, wa, link(0).a, link(0).a.coord(), queue::ISSUED, N as u32)
+                .unwrap();
+            a.write_fenced(wa, bell, u64::from(CREDIT), &(N as u32).to_le_bytes())
+                .unwrap();
+            let (list, want) = window_list((a, wa), (b, wb), 6, max, sink);
+            m.load_entries(a, wa, Dir::AToB, Doorbell::Tensix(bell, CREDIT), &list, 0)
+                .unwrap();
+            a.tick(300_000);
+            landed(b, wb, 0, &want[0], false);
+            a.write_fenced(wa, bell, u64::from(CREDIT), &(N as u32 + 6).to_le_bytes())
+                .unwrap();
+            m.wait_word(b, wb, link(0).b, sink, u64::from(CREDIT), N as u32 + 6)
+                .unwrap();
+            for (i, w) in want.iter().enumerate() {
+                landed(b, wb, i, w, true);
+            }
+            // Held in reset with nothing in flight.
+            assert!(park_quiesced(a, wa, link(0).a).unwrap(), "window {window}");
+            assert!(park_quiesced(b, wb, link(0).b).unwrap(), "window {window}");
+        });
+    }
+}
+
+/// A landing slot is not sent to again before it is written out: the first transfer's 700 small
+/// pieces take far longer to write than the transfers behind it take to arrive, so one sent into its
+/// slot early would be what its last pieces carry.
+#[test]
+fn a_transfer_slow_to_write_out_keeps_its_slot() {
+    in_two_chips(|a, wa, b, wb| {
+        const WINDOW: u32 = 4;
+        let sink = tensix(2, 3);
+        b.write_fenced(wb, sink, u64::from(CREDIT), &[0; 16])
+            .unwrap();
+        let image = tt_firmware_images::ETH_E1;
+        let mut m =
+            Mover::start_one_way(a, wa, b, wb, link(0), image, Niu::Noc1, Dir::AToB, WINDOW)
+                .unwrap();
+        let (ga, gb) = (a.dram_grid(wa).unwrap(), b.dram_grid(wb).unwrap());
+        let whole = (m.max_transfer() - 16) / 64 * 64;
+        let (mut list, mut want) = (Vec::new(), Vec::new());
+        for i in 0..12u32 {
+            let (count, len) = if i % 6 == 0 { (700, 64) } else { (1, whole) };
+            let (mut pieces, mut all) = (Vec::new(), Vec::new());
+            for p in 0..count {
+                let at = 0x10_0000 + u64::from(i) * 0x2_0000 + u64::from(p) * 128;
+                let src = ga.channel((i % 8) as u8).unwrap();
+                let dst = gb.channel(((i + 1) % 8) as u8).unwrap();
+                let src = src.range(at, len.into()).unwrap();
+                let dst = dst.range(at + 0x400_0000, len.into()).unwrap();
+                let data = pattern(len as usize, (i * 31 + p * 7) as u8);
+                a.dram_write(wa, src, &data).unwrap();
+                pieces.push(Piece {
+                    src: Source::Dram(src),
+                    dst: Dest::Dram(dst),
+                    len,
+                });
+                all.push((dst, data));
+            }
+            let signal = Signal::Tensix(sink, CREDIT);
+            list.push(Entry::Pieces { pieces, signal });
+            want.push(all);
+        }
+        m.load_entries(a, wa, Dir::AToB, Doorbell::Ready, &list, 0)
+            .unwrap();
+        m.ring(a, wa, Dir::AToB, 12).unwrap();
+        m.wait_word(b, wb, link(0).b, sink, u64::from(CREDIT), 12)
+            .unwrap();
+        for (i, w) in want.iter().enumerate() {
+            landed(b, wb, i, w, true);
+        }
+    });
+}
+
+/// What a window refuses: a depth that is none, a list the other way, a transfer past a slot or of
+/// no pieces, and a host-posted send once its slots are in use; and a receiver stops at a record
+/// from past the one it waits for.
+#[test]
+fn a_windows_refusals_and_a_record_out_of_order() {
+    in_two_chips(|a, wa, b, wb| {
+        let image = tt_firmware_images::ETH_E1;
+        let sink = tensix(2, 3);
+        b.write_fenced(wb, sink, u64::from(CREDIT), &[0; 16])
+            .unwrap();
+        for bad in [1u32, 3, 16] {
+            let r = Mover::start_one_way(a, wa, b, wb, link(0), image, Niu::Noc1, Dir::AToB, bad);
+            assert!(matches!(r, Err(LinkError::Invalid(_))), "window {bad}");
+        }
+        let mut m =
+            Mover::start_one_way(a, wa, b, wb, link(0), image, Niu::Noc1, Dir::AToB, 4).unwrap();
+        // Posted sends go either way before the queue is loaded.
+        m.send(a, wa, Dir::AToB, Source::Staged, Dest::Landed, 32)
+            .unwrap();
+        m.send(b, wb, Dir::BToA, Source::Staged, Dest::Landed, 32)
+            .unwrap();
+        let (list, want) = window_list((a, wa), (b, wb), 1, queue::window_slot_bytes(4), sink);
+        let long = window_list((a, wa), (b, wb), 1, mover::MAX_LEN, sink).0;
+        let one = Entry::One(Transfer {
+            src: Source::Staged,
+            dst: Dest::Landed,
+            len: 32,
+            signal: Signal::None,
+        });
+        let bell = Doorbell::Ready;
+        let mut refused = |d: &mut Dev<'_>, w: &Window, dir: Dir, l: &[Entry]| {
+            let r = m.load_entries(d, w, dir, bell, l, 0);
+            assert!(matches!(r, Err(LinkError::Invalid(_))), "{r:?}");
+        };
+        refused(b, wb, Dir::BToA, &list);
+        refused(a, wa, Dir::AToB, &long);
+        refused(a, wa, Dir::AToB, &[one]);
+        window_list((a, wa), (b, wb), 1, queue::window_slot_bytes(4), sink);
+        m.load_entries(a, wa, Dir::AToB, bell, &list, 0).unwrap();
+        let r = [
+            m.post(a, wa, Dir::AToB, Source::Staged, Dest::Landed, 32),
+            m.post(b, wb, Dir::BToA, Source::Staged, Dest::Landed, 32),
+        ];
+        assert!(
+            r.iter().all(|r| matches!(r, Err(LinkError::Invalid(_)))),
+            "{r:?}"
+        );
+        let start = m.start_seq(Dir::AToB);
+        m.ring(a, wa, Dir::AToB, 1).unwrap();
+        m.wait_word(b, wb, link(0).b, sink, u64::from(CREDIT), 1)
+            .unwrap();
+        landed(b, wb, 0, &want[0], true);
+        // Transfer 6's record where transfer 2's belongs: the same slot, a lap ahead.
+        let mut forged = [0u8; 32];
+        for at in [0, 28] {
+            forged[at..at + 4].copy_from_slice(&(start + 6).to_le_bytes());
+        }
+        let slot = u64::from((start + 1) % 4);
+        let at = mover::ring::RX_RECORDS + slot * mover::ring::RECORD_BYTES;
+        b.eth_write_fenced(wb, link(0).b, at, &forged).unwrap();
+        a.tick(300_000);
+        assert_eq!(
+            b.read32(wb, link(0).b.coord(), mover::ERROR).unwrap(),
+            mover::error::RECORD_SEQ
+        );
     });
 }

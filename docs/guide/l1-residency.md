@@ -3,8 +3,8 @@
 Each Tensix tile has 1.5 MB of L1. This page says how that memory is divided, how a kernel asks for its share, and how
 a trace keeps small tensors in L1 between ops instead of writing them to GDDR and reading them back.
 
-Code: `tt-isa/src/l1.rs` (the map), `tt-kernels/src/l1.rs` (planning one op), `residency.rs` (planning a trace),
-`plan_store.rs` (plans on disk), `session.rs` (capture). Traces are in [traced-execution.md](traced-execution.md); the
+Code: `tt-isa/src/l1.rs` (the map), `tt-kernels/src/l1.rs` (planning one op), `residency.rs` and `residency/` (planning a trace),
+`plan_store.rs` (plans on disk), `session/{plan,capture}.rs` (planned captures). Traces are in [traced-execution.md](traced-execution.md); the
 memory a product takes is in [matmul.md](matmul.md).
 
 ## The map
@@ -14,6 +14,8 @@ new fixed block that overlaps another does not build.
 
 | Region | What holds it |
 |---|---|
+| `B_RESET` | RISCV B's hardwired reset address: a jump to its image |
+| `ARC_COUNTER` | a word the ARC firmware writes at any time: nothing of ours |
 | `IMAGES` | firmware images, a slot a RISC-V role |
 | `MOVER` | the B mover's list, its scratch and the trace chunk it reads |
 | `NC_IMAGE` | the NC writer's image |
@@ -153,7 +155,7 @@ barrier. Tensors made before the capture, or uploaded during it, keep their slot
   `TT_PROBE_RESIDENCY_STATS` and `TraceError::IntoRegion` say which.
 
 Run the gates `step217_residency_plan`, `step218_l1_write_records`, `step219_residency_decode`,
-`step220_row_delivery`, `step221_l1_map` and `step222_programs_for_traces`. After a change to `residency.rs`, also run
+`step220_row_delivery`, `step221_l1_map` and `step222_programs_for_traces`. After a change to `residency.rs` or `residency/`, also run
 the host gate `plan_models`, which replans recorded models and holds the put-back to costing no plan anything.
 
 ## Rules that must hold

@@ -16,7 +16,9 @@
 //!   the bound, naming the link, the direction and why, the remedy, and the four ends:
 //!   - link 1's receiver (card 0) parked: `link 1, card 1 -> card 0`, nothing arrived;
 //!   - link 0's acknowledgement lost: `link 0, card 1 -> card 0`, the acknowledgement;
-//!   - link 1's landing buffer not the proof's payload: a stale payload.
+//!   - link 1's landing buffer not the proof's payload: a stale payload;
+//!   - a record out of sequence in link 1's receiver before the proof: `RECORD_SEQ`, its numbers,
+//!     no abort (none is configured before the proof passes).
 //!
 //! With no fault (the first claim) the same proof passes: the negative controls' control.
 
@@ -37,11 +39,21 @@ type S<'a> = Session<LibTtsim<'a>>;
 
 type New<'a> = Result<Mesh<LibTtsim<'a>>, MeshError>;
 
+/// Each direction's start when a refusal's numbers are checked (`tt_kernels::link::probe_seq_start`):
+/// link 0's, then link 1's; a proof is the next.
+const STARTS: [u32; 2] = [0x100, 0x200];
+
 /// `f` with the result of `Mesh::new` on two sessions of two tiles each, `fault` forged, and how
-/// long `Mesh::new` took.
+/// long `Mesh::new` took. With a fault each link's direction starts at [`STARTS`]; with none at
+/// random, as a mesh does.
 fn with_new(fault: Option<ProofFault>, f: impl FnOnce(New<'_>, std::time::Duration)) {
     if let Err(e) = fork_scope(|| {
         probe_link_proof(fault);
+        if fault.is_some() {
+            // Every mover's `[a -> b, b -> a]`: link 0 carries card 0's sends (`a -> b`) from
+            // 0x100, link 1 card 1's (`b -> a`) from 0x200.
+            tt_kernels::link::probe_seq_start(Some(STARTS));
+        }
         let mut sim = Simulator::open_path(tt_ttsim::x2_lib_path()).unwrap();
         let sessions: Vec<S<'_>> = sim
             .transports()
@@ -89,6 +101,7 @@ fn the_proof_runs_before_the_first_exchange() {
         );
         assert_ne!(proofs[0].nonce, [0; LINK_PROOF_BYTES]);
         let t = |x| Ethernet::FULL.tile(x).unwrap();
+        let mut proof_seq = [0u32; 2];
         for (s, &(xa, xb)) in LINKS.iter().enumerate() {
             let (tx, rx) = if s == 0 {
                 (t(xa), t(xb))
@@ -102,9 +115,17 @@ fn the_proof_runs_before_the_first_exchange() {
             let w = d.alloc_window(WindowKind::TwoMib).unwrap();
             let st = Mover::state(d, &w, tx).unwrap();
             assert_eq!(
-                (st.sent, st.acked, st.issued, st.queue_len, st.error),
-                (1, 1, 0, 0, 0),
+                (st.acked, st.issued, st.queue_len, st.error),
+                (st.sent, 0, 0, 0),
                 "link {s}'s sender after Mesh::new: one host-posted send, no queue yet: {st:?}"
+            );
+            assert_ne!(st.sent, 0, "link {s}: sends are never numbered 0");
+            proof_seq[s] = st.sent;
+            let anomaly_tile = d.read32(&w, tx.coord(), mover::ABORT_TILE).unwrap();
+            assert_eq!(
+                anomaly_tile,
+                mover::signal_word(words.x(), words.y()),
+                "link {s}'s sender aborts its own card's unit 0 on an anomaly"
             );
             let bell = d
                 .read32(&w, words, u64::from(tt_isa::dm::credit_word(BELL)))
@@ -116,8 +137,8 @@ fn the_proof_runs_before_the_first_exchange() {
             let w = d.alloc_window(WindowKind::TwoMib).unwrap();
             let st = Mover::state(d, &w, rx).unwrap();
             assert_eq!(
-                (st.received, st.error),
-                (1, 0),
+                (st.received, st.error, st.anomalies),
+                (proof_seq[s], 0, 0),
                 "link {s}'s receiver: {st:?}"
             );
             let mut landed = [0u8; LINK_PROOF_BYTES];
@@ -136,13 +157,17 @@ fn the_proof_runs_before_the_first_exchange() {
         let got = mesh.exchange([&own[0].1, &own[1].1]).unwrap();
         mesh.sync().unwrap();
         for (s, &(xa, xb)) in LINKS.iter().enumerate() {
-            // The exchange's queue numbered its sends on from the proof's.
+            // The exchange's window numbered its transfers from the session's start, which the
+            // proof's one send followed too, and counts what the partner took in words of its own
+            // (`ring::TX_ACKED`): `ACKED` stays at the proof's send.
             let tx = t(if s == 0 { xa } else { xb });
             let d = mesh.card(s).device();
             let w = d.alloc_window(WindowKind::TwoMib).unwrap();
             let st = Mover::state(d, &w, tx).unwrap();
             assert!(
-                st.sent > 1 && st.acked == st.sent && st.issued == st.sent - 1,
+                st.issued > 0
+                    && st.acked == proof_seq[s]
+                    && st.sent == proof_seq[s] - 1 + st.issued,
                 "link {s}'s sender after the exchange: {st:?}"
             );
             d.free_window(w);
@@ -200,8 +225,8 @@ fn a_lost_data_direction_is_refused_by_name_within_the_bound() {
         &[
             "link 1, card 1 -> card 0: nothing arrived (the simulator does not model TT-link \
              sequence numbers); ",
-            "the proof did not arrive within 4000000 simulated cycles (card 0's E1 received 0, \
-             card 1's sent 1)",
+            "the proof did not arrive within 4000000 simulated cycles (card 0's E1 received 512, \
+             card 1's sent 513)",
         ],
     );
 }
@@ -213,7 +238,21 @@ fn a_lost_acknowledgement_is_refused_by_name_within_the_bound() {
         &[
             "link 0, card 1 -> card 0: nothing arrived",
             "card 1's acknowledgement of the proof did not arrive within 4000000 simulated \
-             cycles (card 0's E1 acked 0 of 1)",
+             cycles (card 0's E1 acked 256 of 257)",
+        ],
+    );
+}
+
+/// A whole record out of sequence in link 1's receiver before its proof (as an earlier session's
+/// would land): the receiving E1 stops rather than forward it, and before the proof completes
+/// that fails the proof by name -- no card's waits are cancelled, none is configured yet.
+#[test]
+fn a_record_out_of_sequence_fails_the_proof_by_name() {
+    refused(
+        ProofFault::Anomaly(1),
+        &[
+            "link 1, card 1 -> card 0: card 0's E1 mover gave up with code 11 (RECORD_SEQ), \
+           expected 0x201, got 0x202",
         ],
     );
 }

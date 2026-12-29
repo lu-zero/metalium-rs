@@ -11,7 +11,7 @@ burn-backend.workspace = true
 burn-tensor.workspace = true
 # A host tensor's bytes read as its values, not copied (what `burn-backend` reads them with).
 bytemuck = "1"
-burn-autodiff = { version = "=0.21.0", default-features = false, features = ["std"] }
+burn-autodiff.workspace = true
 burn-std = { workspace = true, optional = true }
 burn-ir = { workspace = true, optional = true }
 burn-fusion = { workspace = true, optional = true }
@@ -20,7 +20,7 @@ rand = { version = "0.10", default-features = false, features = ["std", "std_rng
 tt-device.workspace = true
 tt-isa.workspace = true
 # Native scalar conversion for SFPU parameters.
-num-traits = { version = "0.2", default-features = false }
+num-traits.workspace = true
 tt-kernels.workspace = true
 tt-kmd.workspace = true
 tt-firmware-images.workspace = true
@@ -45,3 +45,6 @@ distributed = [
     "burn-tensor/distributed",
     "burn-fusion?/distributed",
 ]
+
+[lints]
+workspace = true

@@ -17,13 +17,13 @@ Current numbers: [performance-scoreboard.md](../learnings/performance-scoreboard
   [expected-failures.toml](../../crates/burn-tt-conformance/expected-failures.toml): listed items are unsupported `F64`,
   Matrix Unit TF32/group-adder precision tolerances (`gelu` grad, `conv3d`, `lu`/`det`, all passing under `--accurate`
   and `--exact`), and ttsim timeouts that pass on silicon.
-- **Native backward overrides.** [ops.rs](../../crates/burn-tt/src/ops.rs) and
+- **Native backward overrides.** [module.rs](../../crates/burn-tt/src/ops/module.rs) and
   [gen_burn.rs](../../xtask/src/gen_burn.rs) route `linear_weight_backward` (`X^T @ dY` flattened into one resident
   matmul over a transposed view), `linear_bias_backward`, `embedding_backward`, `conv2d`/`conv3d`/`conv_transpose`
   backwards, `avg_pool2d`/`adaptive_avg_pool2d`/`max_pool2d_with_indices` backwards,
   `relu`/`sigmoid`/`gelu`/`log_sigmoid` backwards, `interpolate_backward`, `deform_conv2d_backward`, and
   `ctc_loss_backward`.
-- **Traced single-card training.** `TracedTrainingStep` ([trace.rs](../../crates/burn-tt/src/trace.rs)) captures
+- **Traced single-card training.** `TracedTrainingStep` ([training.rs](../../crates/burn-tt/src/trace/training.rs)) captures
   forward, loss, backward, SGD update, and in-place parameter writebacks (`copy_into`) into one replayable stream,
   suppressing derived-tensor caches via `capturing_training()` so replays never read stale transposed or relaid weights.
 - **Resident datasets.** `ResidentSet` ([resident.rs](../../crates/burn-tt/src/resident.rs)) keeps training columns in
@@ -65,7 +65,7 @@ are updated and exchanged.
 | GDDR capture reuse (`set_capture_reuse`) | On for chunks and served models | Off by default — intermediates stay allocated unless `TT_CAPTURE_REUSE=1` |
 | Cross-trace scratch sharing (`TT_SCRATCH_SHARING`) | On by default | Off |
 | Program-cache recovery (`ProgramsScattered` / `ProgramsCrowded`) | Clears refusing unit / retries with `set_spread_capture(true)` | None — fails immediately on fragmentation or crowding |
-| State write-back | One batched `server::copy_all_into` op | Loop of N `server::copy_into` ops (also in `PairTrace`) |
+| State write-back | One batched `server::copy_all_into` op | Loop of N `server::copy_into` ops (also in `GroupTrace`) |
 | Numerics freeze & build cancel | Freezes `Numerics` (`numerics::Capture`), checks `may_build()` | Neither |
 | Introspection / profiling | `ops()`, `footprint()`, `set_name()`, `run_profiled()`, `numerics()` | Not exposed |
 | Burn fusion (`Tt`) | Default in `TracedGenerator` | Broken (`ElementWiseFuser` liveness bug); `tt-mnist/src/trace.rs` hardcodes `InnerBackend = TtBackend` |
@@ -89,14 +89,14 @@ are updated and exchanged.
   `add`+`relu` (with live `mask` as the negative control), plus a silicon smoke entry verifying `tt-mnist --fusion`
   completes and matches unfused loss curves.
 
-### Phase 2: Modernize `TracedTrainingStep` and `PairTrace` to `TracedInference` parity
+### Phase 2: Modernize `TracedTrainingStep` and `GroupTrace` to `TracedInference` parity
 
-- [ ] **Share `TracedInference`'s capture plumbing** in [trace.rs](../../crates/burn-tt/src/trace.rs). Route
+- [ ] **Share `TracedInference`'s capture plumbing** in [inference.rs](../../crates/burn-tt/src/trace/inference.rs). Route
   `TracedTrainingStep::capture` through `may_build()`, `numerics::Capture`, and the
   `ProgramsScattered` / `ProgramsCrowded` retry loop. Support `set_capture_reuse` for training captures so freed
   forward/backward intermediates do not stay pinned for the trace's lifetime.
 - [ ] **Batch state write-backs.** Replace the per-parameter `server::copy_into` loop in `TracedTrainingStep::capture`
-  and `PairTrace` ([mesh_pair.rs](../../crates/burn-tt/src/mesh_pair.rs)) with `server::copy_all_into` (measure the
+  and `GroupTrace` ([trace.rs](../../crates/burn-tt/src/mesh_group/trace.rs)) with `server::copy_all_into` (measure the
   copy cost before considering in-place parameter updates; drop in-place updates if under 3%).
 - [ ] **Expose trace inspection APIs** on `TracedTrainingStep`: `ops()`, `footprint()`, `set_name()`,
   `run_profiled()`, and `numerics()`.
@@ -131,7 +131,7 @@ are updated and exchanged.
 
 ### Phase 5: Scaling backward kernels and mixed-precision training contract
 
-- [ ] **Replace serial per-index `select_add_rows_jobs`** in [tensor.rs](../../crates/tt-kernels/src/tensor.rs). Today
+- [ ] **Replace serial per-index `select_add_rows_jobs`** in [select_add.rs](../../crates/tt-kernels/src/tensor/select_add.rs). Today
   it emits three serial steps (gather, ADD kernel, scatter) per token index `j in 0..n` to preserve exact index-order
   accumulation; replace with a grouped/sorted or segmented row accumulation that scales to `batch * seq >= 2,048-8,192`.
 - [ ] **Port `conv2d` backward off 32-position chunks** in [conv.rs](../../crates/burn-tt/src/ops/conv.rs) onto

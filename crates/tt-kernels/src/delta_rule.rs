@@ -446,16 +446,10 @@ pub fn delta_rule(
     let out = DramTensor::alloc(alloc, out_rows, out_cols)?;
     let fresh = match s_out {
         Some(_) => None,
-        None => match DramTensor::alloc(alloc, s.rows, s.cols) {
-            Ok(t) => Some(t),
-            Err(e) => {
-                alloc.free(&out.placement);
-                return Err(e);
-            }
-        },
+        None => Some(DramTensor::alloc(alloc, s.rows, s.cols)?),
     };
     let s_out = s_out.or(fresh.as_ref()).expect("a state to write");
-    let result = (|| {
+    let jobs = {
         let steps = kernels([kt, vt], route, fidelity)?;
         let mut jobs = Vec::with_capacity(items.len());
         for it in items {
@@ -547,20 +541,8 @@ pub fn delta_rule(
             crate::tensor::share_semaphore_init(&mut job);
             jobs.push(job);
         }
-        Ok(jobs)
-    })();
-    match result {
-        Ok(jobs) => {
-            let desc =
-                crate::graph::OpDesc::new("delta_rule", [s, q, k, v, decay, beta], [&out, s_out]);
-            Ok((Work { desc, out, jobs }, fresh))
-        }
-        Err(e) => {
-            alloc.free(&out.placement);
-            if let Some(t) = &fresh {
-                alloc.free(&t.placement);
-            }
-            Err(e)
-        }
-    }
+        jobs
+    };
+    let desc = crate::graph::OpDesc::new("delta_rule", [s, q, k, v, decay, beta], [&out, s_out]);
+    Ok((Work { desc, out, jobs }, fresh))
 }

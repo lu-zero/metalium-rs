@@ -17,3 +17,6 @@ libc.workspace = true
 # Dev-only: refuse to open another card's node under a shared host's single-card lock
 # (`TT_LOCK_CARD`, set by its tt-lock.sh). Enabled by tt-tests, never by a shipped crate.
 dev-lock = []
+
+[lints]
+workspace = true

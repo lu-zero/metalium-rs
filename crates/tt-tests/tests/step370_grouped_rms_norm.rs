@@ -675,7 +675,7 @@ fn on_tt(n: usize, t: usize, group: usize, streams: usize) {
         .map(|i| ((i * 7919) % 1013) as f32 / 101.3 - 5.0)
         .collect();
     let gv: Vec<f32> = (0..cols).map(|i| 1.0 + (i % 17) as f32 / 16.0).collect();
-    let flex = {
+    let flex = tt_ttsim::fork::outside_fork(|| {
         let d = burn_flex::FlexDevice;
         let x =
             Tensor::<burn_flex::Flex, 3>::from_data(TensorData::new(xv.clone(), [n, t, cols]), &d);
@@ -688,7 +688,7 @@ fn on_tt(n: usize, t: usize, group: usize, streams: usize) {
             .into_data()
             .to_vec::<f32>()
             .unwrap()
-    };
+    });
     with_device(tt_config(), |d| {
         let x = Tensor::<Tt, 3>::from_data(TensorData::new(xv.clone(), [n, t, cols]), &d);
         let g = Tensor::<Tt, 1>::from_data(TensorData::new(gv.clone(), [cols]), &d);

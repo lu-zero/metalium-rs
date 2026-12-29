@@ -53,6 +53,7 @@ fn setup(name: &str, hold: f64, load: f64) -> Setup {
         inner,
         hold: Duration::from_secs_f64(hold),
         silence: Duration::from_millis(300),
+        reset: Some(format!("echo reset >> {}", dir.join("resets").display())),
     };
     let (end, stop) = Stop::channel();
     let (app, keeper) = switch(config, stop).unwrap();
@@ -232,5 +233,35 @@ async fn a_client_that_leaves_loads_nothing_and_a_stop_ends_a_load() {
         status == 503 && said.contains("stopping"),
         "{status} {said}"
     );
+    s.end().await;
+}
+
+/// A server that was killed or did not start may leave the cards unusable: they are reset before the
+/// next one starts. One that was asked to stop closed them.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cards_are_reset_after_a_server_that_failed_and_no_other() {
+    let s = setup("reset", 0.0, 0.0);
+    let resets = || {
+        let log = std::fs::read_to_string(s.dir.join("resets"));
+        log.map_or(0, |l| l.lines().count())
+    };
+    assert_eq!(s.chat(QWEN, "Hi").await.0, 200);
+    assert_eq!(s.chat(INKLING, "Hi").await.0, 200);
+    assert_eq!((s.loaded().await, resets()), (vec![INKLING.into()], 0));
+    let file = s.dir.join(format!("{INKLING}.toml"));
+    let killed = std::process::Command::new("pkill")
+        .args(["-KILL", "-f", file.to_str().unwrap()])
+        .status();
+    assert!(killed.unwrap().success());
+    let begun = Instant::now();
+    while resets() == 0 {
+        assert!(begun.elapsed().as_secs() < 30, "no reset after a kill");
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(s.chat(QWEN, "Hi").await.0, 200);
+    assert_eq!(resets(), 1);
+    assert_eq!(s.chat(BROKEN, "Hi").await.0, 503);
+    assert_eq!(s.chat(QWEN, "Hi").await.0, 200);
+    assert_eq!(resets(), 2);
     s.end().await;
 }

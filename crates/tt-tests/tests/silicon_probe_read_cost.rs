@@ -3,7 +3,7 @@
 //!
 //! `cargo xtask bench --release --device 0 --filter silicon_probe_read_cost`
 //!
-//! - **shipped**: `SELECT_ROWS` (64-byte face rows) and `GATHER_INDEXED` (1,152-byte BFP8 tiles)
+//! - **shipped**: `SELECT_ROWS` (64-byte face rows) and `GATHER_INDEXED` (1,088-byte BFP8 tiles)
 //!   through the shipped mover, as lists of records.
 //! - **bound**: the same sizes from `read_loop_b`, which replays a table of requests the host made
 //!   and checked with `DramMove::new` (`tt_tests::read_loop`, gated on ttsim by `step386`): scattered

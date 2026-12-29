@@ -87,7 +87,9 @@ bounds (`step145`, `step146`).
 | `sort*`, `argsort`, `argtopk`, `topk` | F32 in `total_cmp` order, or I32. Stable, any rank. **An axis of at most 1,024**; a longer one is refused. Empty inputs are refused (`step135`, `step136`). |
 | I32 `sum`, `prod`, `max`, `min` | Wrapping, signed (`step80`, `step132`). |
 
-For the `k` largest of a longer row (`k` up to 16) use `burn_tt::top_k_ids`; for larger `k`, `wide_top_k_ids`.
+For the `k` largest of a longer row (`k` up to 16) use `burn_tt::top_k_ids`; for larger `k`, `wide_top_k_ids`. A sampler on
+the host reads back `top_k_candidates` instead of a vocabulary: short lists that prove whether they hold a row's `k`
+largest (`step279`).
 
 ## Integers and booleans
 
@@ -111,10 +113,11 @@ All of these move words: NaN payloads, `-0.0` and subnormals survive.
 | `select` along the rows of a table | One op that reads only the rows it returns; indices resident. Rank 2, or rank N with leading dimensions of 1; F32, I32, Bool, BF16 (`step171`). `embedding` is this. |
 | `select` elsewhere, `gather` | Column picks and row lookups where they fit (`step237`, `step303`). Otherwise staged: **the host names `outputs x axis` addresses**, slow for a large table. |
 | `scatter_add`, `select_add` | Duplicates add in index order (`step86`). An embedding's gradient (rank-2 F32 table, rows) is three ops an index (`step236`). |
-| `gather_nd`, `scatter_nd` | Every coordinate is checked against its own axis. `Assign` is one row scatter, last duplicate wins: the way to write a KV cache (`step189`, `step273`). `Add`, `Mul`, `Min`, `Max` fold duplicates in index order, `Mul`, `Min` and `Max` with one pass an index (`step127`, `step156`). |
+| `gather_nd`, `scatter_nd` | Every coordinate is checked against its own axis. `Assign` is one row scatter, last duplicate wins (`step189`, `step273`), which keeps more than 32 rows of a tile column on one unit. Where no row is named twice, as in a KV cache's write, use `burn_tt::write_rows`: the same op, dealt over the units. `Add`, `Mul`, `Min`, `Max` fold duplicates in index order, `Mul`, `Min` and `Max` with one pass an index (`step127`, `step156`). |
 | zero-extent tensors | Built on the host: a device buffer cannot have a zero dimension (`step152`). |
 
-BF16 and F16 `slice_assign` and `cat` copy a datum at a time. For a BF16 cache write use `scatter_nd(Assign)`.
+BF16 and F16 `slice_assign` and `cat` copy a datum at a time, except a joined tile that is one whole tile of a piece. For a BF16 cache write use
+`burn_tt::write_rows`.
 
 An index outside its axis is found by the mover on the card and reported as `DOMAIN` at the next wait.
 

@@ -116,8 +116,8 @@ pub extern "Rust" fn firmware_main() -> ! {
         } else {
             Niu::Noc0
         };
-        // The request initiator: 0, or 1 (`NIU_BASE + 0x800`) for the mover
-        // fast path's own (`flag::INITIATOR_1`).
+        // The request initiator: 0, or 1 (`NIU_BASE + 0x800`) the one
+        // `noc::issue_read` uses (`flag::INITIATOR_1`).
         let ini = if flags & flag::INITIATOR_1 != 0 {
             initiator::STRIDE
         } else {
@@ -166,7 +166,11 @@ pub extern "Rust" fn firmware_main() -> ! {
 
         let count = if multicast { 11 } else { 10 };
         let partial = flags & flag::PARTIAL != 0;
-        let mask = if partial { get(rec, word::MASK) } else { u32::MAX };
+        let mask = if partial {
+            get(rec, word::MASK)
+        } else {
+            u32::MAX
+        };
         for (i, &offset) in probe::REGISTERS.iter().take(count).enumerate() {
             if mask & (1 << i) == 0 {
                 continue;

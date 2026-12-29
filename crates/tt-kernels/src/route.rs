@@ -134,15 +134,7 @@ impl RoutePlan {
         let s = self.shape;
         [s.tokens, s.k, s.experts].iter().for_each(|&n| w.len(n));
         w.flag(s.unused == Unused::Skipped);
-        for t in [
-            &self.iota,
-            &self.sentinel,
-            &self.uncounted,
-            &self.page_iota,
-            &self.picks,
-            &self.empty,
-            &self.empty_row,
-        ] {
+        for t in self.tensors() {
             t.write_to(w);
         }
     }
@@ -151,7 +143,7 @@ impl RoutePlan {
     #[doc(hidden)]
     pub fn read_from(
         r: &mut crate::codec::Reader,
-        of: &[tt_isa::dram::DramChannel],
+        of: &crate::lease::Restored,
     ) -> Option<RoutePlan> {
         let shape = RouteShape {
             tokens: r.size()?,
@@ -175,15 +167,17 @@ impl RoutePlan {
         })
     }
 
-    fn tensors(self) -> [DramTensor; 7] {
+    /// Its tensors, in a snapshot's order.
+    #[doc(hidden)]
+    pub fn tensors(&self) -> [&DramTensor; 7] {
         [
-            self.iota,
-            self.sentinel,
-            self.uncounted,
-            self.page_iota,
-            self.picks,
-            self.empty,
-            self.empty_row,
+            &self.iota,
+            &self.sentinel,
+            &self.uncounted,
+            &self.page_iota,
+            &self.picks,
+            &self.empty,
+            &self.empty_row,
         ]
     }
 }
@@ -247,23 +241,15 @@ impl<T: Transport> Session<T> {
         let empty: Vec<u32> = (0..32 * p)
             .flat_map(|s| [(s % t) as u32, n as u32])
             .collect();
-        let mut made: Vec<DramTensor> = Vec::new();
-        let result = (|| {
-            made.push(self.upload(&iota, t, k * w)?);
-            made.push(self.upload_bits(&sentinel, 1, w, Elem::Bool)?);
-            made.push(self.upload_bits(&uncounted, 1, w, Elem::Bool)?);
-            made.push(self.upload_bits(&page_iota, p, w, Elem::I32)?);
-            made.push(self.upload_bits(&picks, n, 2, Elem::I32)?);
-            made.push(self.upload_bits(&empty, 32 * p, 2, Elem::I32)?);
-            made.push(self.upload_bits(&[0, n as u32], 1, 2, Elem::I32)?);
-            Ok::<_, TensorError>(())
-        })();
-        if let Err(error) = result {
-            for t in made {
-                self.free(t)?;
-            }
-            return Err(error);
-        }
+        let made = [
+            self.upload(&iota, t, k * w)?,
+            self.upload_bits(&sentinel, 1, w, Elem::Bool)?,
+            self.upload_bits(&uncounted, 1, w, Elem::Bool)?,
+            self.upload_bits(&page_iota, p, w, Elem::I32)?,
+            self.upload_bits(&picks, n, 2, Elem::I32)?,
+            self.upload_bits(&empty, 32 * p, 2, Elem::I32)?,
+            self.upload_bits(&[0, n as u32], 1, 2, Elem::I32)?,
+        ];
         let mut it = made.into_iter();
         let mut next = || it.next().expect("seven constants");
         Ok(RoutePlan {
@@ -280,23 +266,14 @@ impl<T: Transport> Session<T> {
 
     /// Free a [`RoutePlan`]'s tensors.
     pub fn free_route_plan(&mut self, plan: RoutePlan) -> Result<()> {
-        for t in plan.tensors() {
-            self.free(t)?;
-        }
-        Ok(())
+        drop(plan);
+        self.reclaim()
     }
 
     /// Free a [`RoutePages`]' tensors.
     pub fn free_route_pages(&mut self, pages: RoutePages) -> Result<()> {
-        for t in [
-            pages.page_ids,
-            pages.page_rows,
-            pages.page_picks,
-            pages.slot_of,
-        ] {
-            self.free(t)?;
-        }
-        Ok(())
+        drop(pages);
+        self.reclaim()
     }
 
     /// The route table of a chunk's picks `ids` (I32 `[t, k]` on the card, local ids: `0..E` this
@@ -316,47 +293,12 @@ impl<T: Transport> Session<T> {
                 ids.rows, ids.cols, shape.tokens, shape.k
             )));
         }
-        let mut tmp: Vec<DramTensor> = Vec::new();
-        let mut outs: Vec<DramTensor> = Vec::new();
-        let result = self.route_pages_into(ids, plan, &mut tmp, &mut outs);
-        for t in tmp {
-            self.free(t)?;
-        }
-        if let Err(error) = result {
-            for t in outs {
-                self.free(t)?;
-            }
-            return Err(error);
-        }
-        let mut it = outs.into_iter();
-        let mut next = || it.next().expect("four outputs");
-        Ok(RoutePages {
-            slot_of: next(),
-            page_ids: next(),
-            page_rows: next(),
-            page_picks: next(),
-        })
-    }
-
-    /// [`Session::route_pages`]' ops: every intermediate pushed to `tmp` (freed by the caller,
-    /// whatever happens) and each output to `outs` in the order `slot_of`, `page_ids`,
-    /// `page_rows`, `page_picks`.
-    fn route_pages_into(
-        &mut self,
-        ids: &DramTensor,
-        plan: &RoutePlan,
-        tmp: &mut Vec<DramTensor>,
-        outs: &mut Vec<DramTensor>,
-    ) -> Result<()> {
-        let shape = plan.shape;
         let (t, k, w, p) = (shape.tokens, shape.k, shape.width(), shape.pages());
         let n = t * k;
         // The one-hot of each token's picks, a block a pick: `[t, k w]`, column `j w + e` true
         // where pick `j` is expert `e` (`e < E`; the plan's -1 never matches).
         let ids_f = self.eltwise(op(kind_sfpu::I32_TO_F32, 0.0), ids, None)?;
-        tmp.push(ids_f.clone());
         let spread = self.spread_cols(&ids_f)?;
-        tmp.push(spread.clone());
         let one_hot = self.eltwise3_spread(
             op(kind_sfpu::EQ, 0.0),
             &plan.iota,
@@ -364,7 +306,6 @@ impl<T: Transport> Session<T> {
             None,
             [w / 32, 0],
         )?;
-        tmp.push(one_hot.clone());
         // Its blocks summed, halves at a time: `counts[t, e]`, the token's picks of expert `e`
         // (0 or 1 for distinct ids). An odd count's last block is added at the end.
         let mut cur = one_hot.retyped(Elem::I32)?;
@@ -378,7 +319,6 @@ impl<T: Transport> Session<T> {
                 Some(block(&cur, h * w, h * w)),
                 None,
             )?;
-            tmp.push(sum.clone());
             if blocks % 2 == 1 {
                 left.push((cur.clone(), 2 * h * w));
             }
@@ -392,46 +332,33 @@ impl<T: Transport> Session<T> {
                 Some(block(&x, col, w)),
                 None,
             )?;
-            tmp.push(sum.clone());
             cur = sum;
         }
         let counts = cur;
         // Each pick's rank within its expert, plus one: the inclusive sum down the tokens.
         let ranks = self.scan(&counts, ScanOp::ISum)?;
-        tmp.push(ranks.clone());
         // Each expert's picks, then pages: `ceil(c / 32)`.
         let total = self.reduce(&counts, ReduceOp::SumI32, Axis::Rows)?;
-        tmp.push(total.clone());
         let plus = self.eltwise(op(kind_sfpu::INT_ADD_S, int(31)), &total, None)?;
-        tmp.push(plus.clone());
         let pages = self.eltwise(op(kind_sfpu::INT_SHR_S, int(5)), &plus, None)?;
-        tmp.push(pages.clone());
         // Each expert's first page: the exclusive sum of the pages, along the row. The row as a
         // column shifted down by one (its first datum the last column's, an empty one: `w > E`),
         // summed down, and laid back as a row.
         let shifted: Vec<[usize; 2]> = (0..w).map(|c| [0, (c + w - 1) % w]).collect();
         let column = self.repack(&pages, &shifted, [w, 1])?;
-        tmp.push(column.clone());
         let starts_col = self.scan(&column, ScanOp::ISum)?;
-        tmp.push(starts_col.clone());
         let back: Vec<[usize; 2]> = (0..w).map(|c| [c, 0]).collect();
         let starts = self.repack(&starts_col, &back, [1, w])?;
-        tmp.push(starts.clone());
         // A pick's slot: `32 start[e] + rank - 1`, or the sentinel off the card.
         let first = self.eltwise(op(kind_sfpu::INT_SHL_S, int(5)), &starts, None)?;
-        tmp.push(first.clone());
         let less = self.eltwise(op(kind_sfpu::INT_SUB_S, int(1)), &first, None)?;
-        tmp.push(less.clone());
         let offset = self.eltwise(
             op(kind_sfpu::INT_MASK_FILL, int(shape.sentinel() as i64)),
             &less,
             Some(&plan.sentinel),
         )?;
-        tmp.push(offset.clone());
         let slots = self.eltwise(op(kind_sfpu::INT_ADD, 0.0), &ranks, Some(&offset))?;
-        tmp.push(slots.clone());
         let slot_of = self.pick_columns(&slots, ids)?;
-        outs.push(slot_of.clone());
         // A page's expert: how many experts' pages end at or before it (expert `e`'s end is
         // expert `e + 1`'s first page), up to `E`; an unused page counts them all.
         let ends = self.eltwise(
@@ -439,28 +366,27 @@ impl<T: Transport> Session<T> {
             &starts,
             Some(&plan.uncounted),
         )?;
-        tmp.push(ends.clone());
         let past = self.eltwise(op(kind_sfpu::INT_GE, 0.0), &plan.page_iota, Some(&ends))?;
-        tmp.push(past.clone());
         let page_ids = self.reduce(&past.retyped(Elem::I32)?, ReduceOp::SumI32, Axis::Cols)?;
-        outs.push(page_ids);
         // The picks scattered into their slots, `(token, r)` a slot; the sentinel's slot (the
         // last, always unused) restored after. Every other slot is one pick's, so the units may
         // share the picks: only the sentinel repeats, and the restore waits for them all.
         let flat: Vec<[usize; 2]> = (0..n).map(|r| [r / k, r % k]).collect();
         let flat = self.repack(&slot_of, &flat, [1, n])?;
-        tmp.push(flat.clone());
         let table = self.copy(&plan.empty)?;
-        tmp.push(table.clone());
         let picks = BlockOperand::whole(&plan.picks);
         self.scatter_rows_with(&table, &flat, picks, false, Repeats::Unordered)?;
         self.write_rows(&table, &plan.empty_row, &[(32 * p - 1, 0)])?;
         // Each column as a `[1, P 32]` index row.
-        for c in 0..2 {
+        let mut column = |c: usize| {
             let sources: Vec<[usize; 2]> = (0..32 * p).map(|s| [s, c]).collect();
-            let row = self.repack(&table, &sources, [1, 32 * p])?;
-            outs.push(row);
-        }
-        Ok(())
+            self.repack(&table, &sources, [1, 32 * p])
+        };
+        Ok(RoutePages {
+            slot_of,
+            page_ids,
+            page_rows: column(0)?,
+            page_picks: column(1)?,
+        })
     }
 }

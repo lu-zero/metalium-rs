@@ -4,10 +4,16 @@ title: "LLM support is generic across architectures, not model-specific"
 status: "accepted"
 affected_paths:
   - "crates/tt-models/src/generate.rs"
+  - "crates/tt-models/src/generate/decoder.rs"
+  - "crates/tt-models/src/generate/fixed.rs"
+  - "crates/tt-models/src/generate/shapes.rs"
+  - "crates/tt-models/src/generate/traced.rs"
   - "crates/tt-models/src/kv_cache.rs"
   - "crates/tt-models/src/rope.rs"
   - "crates/tt-models/src/llama.rs"
   - "crates/burn-tt/src/trace.rs"
+  - "crates/burn-tt/src/trace/inference.rs"
+  - "crates/burn-tt/src/trace/shared_state.rs"
   - "crates/tt-tests/tests/step187_traced_generation.rs"
 ---
 

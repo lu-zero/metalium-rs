@@ -14,11 +14,7 @@
 //!    four ops and four arrivals a unit.
 //! 2. **Replays are the eager run, bit for bit,** over three sets of fresh operands written in, and
 //!    an eager op after each replay that reads its results on other units sees them.
-//! 3. **An element-wise op follows its operand's runs** (`Session::set_follow_runs`): RMSNorm's
-//!    division deals a `[1, 1024]` row over 16 of 32 units (two tiles a unit); the product by
-//!    `gamma` after it takes the same 16, so the barrier between them is unneeded and pruned. With
-//!    following off it spreads over 32 and the barrier stays. Replays equal the eager run either way.
-//! 4. **The negative control:** with every barrier pruned (`barriers::probe_prune_every_barrier`),
+//! 3. **The negative control:** with every barrier pruned (`barriers::probe_prune_every_barrier`),
 //!    `step208`'s slow op then its readers: the readers' streams no longer wait for it. (A replay's
 //!    units did not race on ttsim or card 0, so its bits stay right: see the test.) The
 //!    classifier's own controls are `tt_kernels::barriers`' unit tests.
@@ -34,18 +30,13 @@ const UNITS: usize = 8;
 
 #[cfg(not(feature = "silicon"))]
 fn with_tiles(test: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    with_n_tiles(UNITS, test)
-}
-
-#[cfg(not(feature = "silicon"))]
-fn with_n_tiles(units: usize, test: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
     fork_scope(|| {
         let mut simulator = tt_ttsim::Simulator::open().unwrap();
         let device = tt_device::Device::open(simulator.transport()).unwrap();
         let mut session = Session::open(
             device,
             tt_firmware_images::ROLES,
-            TileChoice::Count(units),
+            TileChoice::Count(UNITS),
             |_, _| Ok(None),
         )
         .unwrap();
@@ -59,16 +50,11 @@ fn with_n_tiles(units: usize, test: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<
 
 #[cfg(feature = "silicon")]
 fn with_tiles(test: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    with_n_tiles(UNITS, test)
-}
-
-#[cfg(feature = "silicon")]
-fn with_n_tiles(units: usize, test: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
     fork_scope(|| {
         let mut session = Session::open_card(
             tt_tests::backend::device_index(),
             tt_firmware_images::ROLES,
-            TileChoice::Count(units),
+            TileChoice::Count(UNITS),
         )
         .unwrap();
         session
@@ -273,7 +259,7 @@ fn a_same_deal_chain_is_pruned_and_replays_bit_for_bit() {
 const SLOW: (usize, usize, usize) = (32, 8192, 32);
 const READER: (usize, usize) = (256, 32);
 
-/// Claim four: with every barrier pruned, the readers' streams no longer wait for the slow op.
+/// Claim three: with every barrier pruned, the readers' streams no longer wait for the slow op.
 /// Their bits are reported, not held: a replay's units did not race on either target, so this
 /// pruned trace gave the right bits on ttsim (also with `step208`'s release broken) and on card 0
 /// (also with the slow op at `K` 65536, run `1793038688`), as `step176`'s dropped waits did
@@ -338,84 +324,6 @@ fn pruning_a_needed_barrier_gives_other_bits() {
         }
         eprintln!("negative control: {wrong} of 8 replays gave other bits");
         for t in [x, wt, z] {
-            s.free(t).unwrap();
-        }
-    });
-}
-
-/// Claim three.
-#[test]
-fn a_norm_s_scale_follows_its_runs_and_its_barrier_goes() {
-    with_n_tiles(32, |s| {
-        let k = 1024;
-        let add = Eltwise {
-            kind: kind::ADD,
-            scalar: 0.0,
-            scalar2: 0.0,
-        };
-        let row = |seed: usize| -> Vec<f32> {
-            bits(k, seed)
-                .iter()
-                .enumerate()
-                .map(|(i, b)| b + (i % 7) as f32 * 0.25)
-                .collect()
-        };
-        let x = s.upload(&row(1), 1, k).unwrap();
-        let dz = s.upload(&row(2), 1, k).unwrap();
-        let gamma = s.upload(&row(3), 1, k).unwrap();
-        let w = s.upload(&bits(k * 64, 4), k, 64).unwrap();
-        let step = |s: &mut Session<_>| {
-            let y = s.eltwise(add, &x, Some(&dz)).unwrap();
-            let n = s.rms_norm(&y, None, 1e-5).unwrap();
-            let g = ew(s, kind::MUL, &n, &gamma);
-            let p = mm(s, &g, &w);
-            (p, vec![y, n, g])
-        };
-        for follow in [false, true] {
-            s.set_follow_runs(follow);
-            let mut eager = Vec::new();
-            for seed in [10usize, 20, 21] {
-                s.write(&x, &row(seed)).unwrap();
-                let (p, rest) = step(s);
-                eager.push(s.download(&p).unwrap());
-                for t in rest.into_iter().chain([p]) {
-                    s.free(t).unwrap();
-                }
-            }
-            s.write(&x, &row(10)).unwrap();
-            s.begin_trace().unwrap();
-            let (p, rest) = step(s);
-            let id = s.end_trace().unwrap();
-            let pruned = s.last_barrier_prune();
-            if follow {
-                assert!(
-                    matches!(pruned, Some(Ok(q)) if q.ops == [4, 3]),
-                    "{pruned:?}"
-                );
-            } else {
-                assert_eq!(
-                    pruned, None,
-                    "the norm and its scale deal apart: nothing pruned"
-                );
-            }
-            let mut got = vec![s.download(&p).unwrap()];
-            for seed in [20usize, 21] {
-                s.write(&x, &row(seed)).unwrap();
-                s.replay(id).unwrap();
-                got.push(s.download(&p).unwrap());
-            }
-            for (i, (g, e)) in got.iter().zip(&eager).enumerate() {
-                assert!(
-                    same_bits(g, e),
-                    "follow {follow}, run {i}: the replay is the eager run"
-                );
-            }
-            s.release_trace(id).unwrap();
-            for t in rest.into_iter().chain([p]) {
-                s.free(t).unwrap();
-            }
-        }
-        for t in [x, dz, gamma, w] {
             s.free(t).unwrap();
         }
     });

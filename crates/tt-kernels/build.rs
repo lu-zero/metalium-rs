@@ -8,7 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
-/// The files that make a product's programs and jobs, under `src`. The session's and the tensors' are
+/// The files that make a product's programs and jobs, under `src`, each with the folder of its name: a
+/// file's modules are the file's ([`is_product`]). The session's and the tensors' are
 /// not among them: they change with most commits, and a shortlist's candidates are timed again to
 /// tell whether they changed a product.
 const PRODUCT: [&str; 14] = [
@@ -27,6 +28,13 @@ const PRODUCT: [&str; 14] = [
     "source_banks.rs",
     "tile_op",
 ];
+
+/// Whether `rel`, a path under `src`, is one of [`PRODUCT`]'s: `matmul.rs` itself, or anything in `matmul/`.
+fn is_product(rel: &Path) -> bool {
+    PRODUCT
+        .iter()
+        .any(|p| rel.starts_with(p) || rel.starts_with(p.trim_end_matches(".rs")))
+}
 
 /// FNV-1a over length-prefixed parts.
 struct Hash(u64);
@@ -74,7 +82,7 @@ fn main() {
             let bytes = std::fs::read(&f).unwrap_or_default();
             every.eat(name.as_bytes());
             every.eat(&bytes);
-            if i == 1 || PRODUCT.iter().any(|p| rel.starts_with(p)) {
+            if i == 1 || is_product(rel) {
                 product.eat(name.as_bytes());
                 product.eat(&bytes);
             }

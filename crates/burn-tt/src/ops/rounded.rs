@@ -15,6 +15,8 @@
 //! - [`matmul_wide`]: `x @ w` over both operands' exact values (F32 or BF16), an F32 result -- bit
 //!   for bit `x.cast(F32) @ w.cast(F32)`, `w` read where it lies, a transposed view included (a
 //!   tied table's head, `last @ table^T`, reading the BF16 table its lookup reads).
+//! - [`matmul_stored`]: [`matmul_as`] with a logical F32 result stored block-float, for a tensor
+//!   whose bytes are moved more than they are read -- bit for bit the F32 product stored so.
 //!
 //! Each is exact against its composition, so a schedule's choice (ADR 0005), not a numeric one:
 //! the rounding is the one the composition's cast makes, done in `Dst` before the pack. `None` on
@@ -23,6 +25,7 @@
 use burn_backend::{DType, TensorMetadata};
 
 use super::*;
+use crate::storage::{BfpFormat, StorageFormat};
 use crate::TtTensor;
 
 /// [`silu_mul_as`] on `TtBackend`: one SFPU pass (`SILU_MUL`) whose F32 result is rounded once to
@@ -103,6 +106,24 @@ pub(crate) fn matmul_tt_as(x: TtTensor, w: TtTensor, out: DType) -> TtTensor {
     made
 }
 
+/// [`matmul_stored`] on `TtBackend`: BFP8 a product packs itself; another format is stored of the
+/// F32 product.
+fn matmul_tt_stored(x: TtTensor, w: TtTensor, format: BfpFormat) -> TtTensor {
+    let _op = crate::report::enter("float_matmul", true);
+    let packed = (format == BfpFormat::Bfp8)
+        .then(|| packed_weight_matmul_into(&x, &w, Elem::BFP8))
+        .flatten();
+    let made = packed.unwrap_or_else(|| {
+        matmul_tt_as(x, w, DType::F32).with_storage(match format {
+            BfpFormat::Bfp8 => StorageFormat::Bfp8,
+            BfpFormat::Bfp4 => StorageFormat::Bfp4,
+            BfpFormat::Bfp2 => StorageFormat::Bfp2,
+        })
+    });
+    crate::report::made(true);
+    made
+}
+
 /// [`matmul_wide`] on `TtBackend`: one product over both operands' values with an F32 result
 /// ([`wide_matmul`]), else the composition of the widened operands.
 pub(crate) fn matmul_tt_wide(x: TtTensor, w: TtTensor) -> TtTensor {
@@ -135,6 +156,8 @@ enum Kind {
     Matmul,
     /// [`matmul_wide`]: an F32 result over both operands' exact values.
     MatmulWide,
+    /// [`matmul_stored`]: an F32 result in this storage.
+    MatmulStored(BfpFormat),
 }
 
 fn run(kind: Kind, a: TtTensor, b: TtTensor, out: DType) -> TtTensor {
@@ -143,6 +166,7 @@ fn run(kind: Kind, a: TtTensor, b: TtTensor, out: DType) -> TtTensor {
         Kind::SiluMul => silu_mul_tt_as(a, b, out),
         Kind::Matmul => matmul_tt_as(a, b, out),
         Kind::MatmulWide => matmul_tt_wide(a, b),
+        Kind::MatmulStored(format) => matmul_tt_stored(a, b, format),
     }
 }
 
@@ -314,6 +338,33 @@ pub fn matmul_as<B: burn_backend::Backend, const D: usize>(
     }
     shape[D - 1] = n;
     dispatch(Kind::Matmul, x, w, shape.into(), dtype)
+}
+
+/// `x @ w` as [`matmul_as`] makes it in F32, held as `format` ([`crate::storage`]): bit for bit
+/// `matmul_as(x, w, F32).with_storage(format)`. A BFP8 result of a product streamed over its weight
+/// ([`packs_bfp8`]) is packed as it is made. `None` as [`matmul_as`]'s.
+///
+/// An op that reads storage widens it, and one of two operands so held makes its result so
+/// ([`crate::storage`]): [`crate::sum_norm_add`] reads two such parts as they lie, with an F32 result.
+pub fn matmul_stored<B: burn_backend::Backend, const D: usize>(
+    x: &burn_tensor::Tensor<B, D>,
+    w: &burn_tensor::Tensor<B, 2>,
+    format: BfpFormat,
+) -> Option<burn_tensor::Tensor<B, D>> {
+    let mut shape = x.shape().to_vec();
+    let [k, n] = w.dims();
+    if D < 2 || shape[D - 1] != k {
+        return None;
+    }
+    shape[D - 1] = n;
+    let kind = Kind::MatmulStored(format);
+    dispatch(kind, x, w, shape.into(), DType::F32)
+}
+
+/// Whether a product of `rows` rows packs a BFP8 result as it is made, given a weight it streams
+/// over (stored BFP8, a BF16 `x`): of fewer rows, [`matmul_stored`] converts the F32 product.
+pub fn packs_bfp8(rows: usize) -> bool {
+    tt_kernels::matmul::weight_stream::takes_rows(rows)
 }
 
 /// `x @ w` (`x` `[.., m, k]`, `w` `[k, n]`) over both operands' exact values -- each F32 or BF16 --

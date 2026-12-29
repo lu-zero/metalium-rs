@@ -36,7 +36,7 @@ use burn_tt::{Tt, TtBackend, TtDevice};
 use ladder_support::{assert_same, bits, prompt};
 use tt_models::generate::{generate_fixed, Generation, Shapes, TracedBackend, TracedGenerator};
 use tt_models::llama::{Llama, LlamaConfig};
-use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::burn_device::{assert_native_model, with_device, with_device_uncached, Config};
 
 const MAX_LEN: usize = 16;
 const BUCKETS: [usize; 2] = [4, 8];
@@ -222,7 +222,7 @@ fn a_decoder_on_tt_captures_and_replays_as_eagerly() {
     ignore = "model workload, silicon tier: cargo xtask silicon --release --filter step193_fusion_decode_trace"
 )]
 fn tt_and_tt_backend_compared() {
-    with_device(Config::default(), |d| {
+    with_device_uncached(Config::default(), |d| {
         for (what, config) in configs() {
             let reference = Llama::<TtBackend>::new(&config, &d);
             let native = traced_run(&reference, &format!("TtBackend, {what}"), &d);

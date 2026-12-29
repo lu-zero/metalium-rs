@@ -16,8 +16,8 @@
 //! are pinned beside its jobs, in `golden/planned_<client>.txt`. Each test builds its cases twice,
 //! the second time from the builders' memos, and requires the same jobs and notes both times.
 //!
-//! The builders read a few process-wide switches (`TT_PAIR_ORDER`, `TT_BF16_PLANS`,
-//! `TT_MATMUL_BLOCK`, `TT_COL_ONCE`, `TT_MATH`): the goldens are their defaults, so the test
+//! The builders read a few process-wide switches (`TT_PAIR_ORDER`, `TT_MATMUL_BLOCK`,
+//! `TT_COL_ONCE`, `TT_MATH`): the goldens are their defaults, so the test
 //! refuses to run with any of them set, and holds [`tensor::SWITCHES`] while it reads them.
 
 use std::fmt::Write as _;
@@ -83,6 +83,13 @@ fn job(out: &mut String, k: usize, job: &Job) {
                 loops,
                 half,
             } => {
+                for t in 0..3 {
+                    let code = crate::code::Code {
+                        ins: roles[t].clone(),
+                        loops: loops[t].clone(),
+                    };
+                    assert_eq!(code.unsettled(), None, "role {t}: `datapath::gpr_settled`");
+                }
                 let roles: Vec<String> = roles
                     .iter()
                     .map(|r| format!("{}:{:016x}", r.len(), fnv(r.iter().map(|i| i.word()))))
@@ -280,7 +287,6 @@ fn pinned_twice(client: &str, cases: impl Fn(&mut String)) {
 fn defaults() -> std::sync::MutexGuard<'static, ()> {
     for var in [
         "TT_PAIR_ORDER",
-        "TT_BF16_PLANS",
         "TT_MATMUL_BLOCK",
         "TT_DST_SUBBLOCKS",
         "TT_COL_ONCE",

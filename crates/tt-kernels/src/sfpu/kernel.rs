@@ -76,16 +76,14 @@ pub enum Operands {
 /// (`sfpu::ops::code_for_rows_as`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Formats {
-    /// Every operand a BF16 tile in its L1 slot: its header, then 1,024 two-byte datums (as
-    /// `record::READ_RUN` reads a BF16 tensor's slot whole).
-    pub bf16_in: bool,
+    pub input: Input,
     pub out: Out,
 }
 
 impl Formats {
     /// FP32 operands, an FP32 result: every run before native BF16.
     pub const FP32: Formats = Formats {
-        bf16_in: false,
+        input: Input::Fp32,
         out: Out::Fp32,
     };
 
@@ -93,7 +91,47 @@ impl Formats {
     pub fn pack(&self) -> tt_isa::tile::L1Format {
         match self.out {
             Out::Bf16 | Out::Bf16Unrounded => tt_isa::tile::L1Format::Bf16,
+            Out::Bfp8 => tt_isa::tile::L1Format::Bfp8,
             Out::Fp32 | Out::Bf16AsFp32 => tt_isa::tile::L1Format::Fp32,
+        }
+    }
+}
+
+/// What a run's operands are, every one of them ([`Formats`]).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Input {
+    /// FP32 tiles, unpacked to `Dst`.
+    #[default]
+    Fp32,
+    /// A BF16 tile in its L1 slot: its header, then 1,024 two-byte datums (as `record::READ_RUN`
+    /// reads a BF16 tensor's slot whole).
+    Bf16,
+    /// A BFP8 tile in its L1 slot, whole: 64 exponents, then 1,024 one-byte datums, no header.
+    /// Its exponents lie apart from its datums, so it goes through `SrcA` in one piece, which holds
+    /// a tile, and to `Dst` in eight moves.
+    Bfp8,
+}
+
+impl Input {
+    /// Whether the operands go through `SrcA`, widened on their way to `Dst`.
+    pub fn packed(self) -> bool {
+        self != Input::Fp32
+    }
+
+    /// The format a tile lies in L1 in.
+    const fn tile(self) -> tt_isa::format::TileFormat {
+        match self {
+            Input::Fp32 => tt_isa::format::TileFormat::FP32,
+            Input::Bf16 => tt_isa::format::TileFormat::BF16,
+            Input::Bfp8 => tt_isa::format::TileFormat::BFP8,
+        }
+    }
+
+    /// The pieces a packed tile is unpacked in, and the datums of each.
+    fn pieces(self) -> (u32, u32) {
+        match self {
+            Input::Bfp8 => (1, TILE_DATUMS),
+            _ => (CHUNKS, crate::datapath::BF16_CHUNK_DATUMS),
         }
     }
 }
@@ -112,6 +150,10 @@ pub enum Out {
     /// Packed as BF16 without the rounding, which the packer then truncates: a gate's negative
     /// control only (`tensor::probe_bf16_result`), never a result.
     Bf16Unrounded,
+    /// Packed as BFP8 from the FP32 datums, as `bfp::compress` packs a weight: each group of sixteen
+    /// shares an exponent (`tt_layout::bfp`, the packer bit for bit). A weight stream's result only
+    /// (`matmul::weight_stream`).
+    Bfp8,
 }
 
 impl Out {
@@ -306,8 +348,8 @@ pub(crate) fn roles_code_validated(
     formats: Formats,
 ) -> ([Vec<Instruction>; 3], [Vec<crate::code::Loop>; 3]) {
     assert!(
-        !formats.bf16_in || widened_rows(operands).is_some(),
-        "{operands:?} has no BF16 form"
+        !formats.input.packed() || widened_rows(operands).is_some(),
+        "{operands:?} has no packed form"
     );
     assert!(
         !(checked && formats != Formats::FP32),
@@ -328,26 +370,24 @@ pub fn widened_rows(operands: Operands) -> Option<&'static [u32]> {
     }
 }
 
-/// One chunk of a BF16 widening, as `bf16::expand` moves it: the `UNPACR` that hands `SrcA` to
-/// the Matrix Unit (T0), and the `MOVA2D` of its eight rows to `Dst` row `row`, the wait for it
-/// and the bank's release (T1).
-fn bf16_chunk(row: u32) -> (Instruction, [Instruction; 3]) {
+/// One piece of a packed operand's widening, as `bf16::expand` moves it: the `UNPACR` that hands
+/// `SrcA` to the Matrix Unit (T0), and the `MOVA2D`s of its rows, eight each, to `Dst` from row
+/// `row` on, the wait for them and the bank's release (T1).
+fn piece(input: Input, row: u32) -> (Instruction, Vec<Instruction>) {
     use tt_isa::isa::generated::encode::{Mova2D, UnpacrRegular};
-    let (unpack, banks) = tt_isa::matrix::Banks::after_reset()
+    let (unpack, mut banks) = tt_isa::matrix::Banks::after_reset()
         .unpack_a(UnpacrRegular::ZERO.multi_context_mode(1))
         .unwrap();
-    let (mova, banks) = banks
-        .mova2d(Mova2D::ZERO.move8_rows(1).dst_row(row))
-        .unwrap();
-    let (release, _) = banks.release_a().unwrap();
-    (
-        unpack,
-        [
-            mova,
-            backend::wait_for_matrix(Before::EVERYTHING).unwrap(),
-            release,
-        ],
-    )
+    let mut math = Vec::new();
+    for at in (0..input.pieces().1 / 16).step_by(8) {
+        let to = Mova2D::ZERO.move8_rows(1).src_row(at).dst_row(row + at);
+        let (mova, after) = banks.mova2d(to).unwrap();
+        math.push(mova);
+        banks = after;
+    }
+    math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+    math.push(banks.release_a().unwrap().0);
+    (unpack, math)
 }
 
 /// Chunks a BF16 tile is widened in, and the bytes of L1 each covers.
@@ -358,14 +398,15 @@ const CHUNK_BYTES: u64 = crate::datapath::BF16_CHUNK_DATUMS as u64 * 2;
 /// and moved to its operand's `Dst` rows, `free` handed back after every chunk but the tile's
 /// last (the packer hands back that one); the SFPU's program follows, with the operands in
 /// `Dst`. As `bf16::expand`'s math role does each tile's eight.
-fn widen_math(operands: Operands, s: SfpuSemaphores) -> Vec<Instruction> {
+fn widen_math(operands: Operands, input: Input, s: SfpuSemaphores) -> Vec<Instruction> {
     let rows = widened_rows(operands).expect("checked by the caller");
+    let (pieces, datums) = input.pieces();
     let mut m = Vec::new();
     for (k, &row) in rows.iter().enumerate() {
-        for c in 0..CHUNKS {
+        for c in 0..pieces {
             m.extend(sync::take(s.unpacked, Before::MATRIX));
-            m.extend(bf16_chunk(row + 8 * c).1);
-            if !(k + 1 == rows.len() && c + 1 == CHUNKS) {
+            m.extend(piece(input, row + c * datums / 16).1);
+            if !(k + 1 == rows.len() && c + 1 == pieces) {
                 m.extend(sync::post_after(Unit::Matrix, s.free));
             }
         }
@@ -378,18 +419,18 @@ fn widen_math(operands: Operands, s: SfpuSemaphores) -> Vec<Instruction> {
 /// face), and a stale counter moves where a tile is read from (`tt-metal-comparison.md`,
 /// G11) -- and its configuration: whole FP32 tiles into `Dst`, or a BF16 run's chunks into
 /// `SrcA` (`datapath::bf16_chunk_config`, with the `Src` path's `ThreadConfig`).
-fn unpack_prelude(layout: &Layout, bf16: bool) -> Vec<Instruction> {
-    let mut unpack = if bf16 {
+fn unpack_prelude(layout: &Layout, input: Input) -> Vec<Instruction> {
+    let mut unpack = if input.packed() {
         crate::datapath::src_thread_config()
     } else {
         thread_config()
     };
     unpack.extend(crate::datapath::clear_unpacker0_adcs());
     let mut words = ConfigWords::new();
-    if bf16 {
-        crate::datapath::bf16_chunk_config(&mut words, layout.a_at);
-    } else {
-        tile_unpack_config(&mut words, layout.a_at);
+    match input {
+        Input::Fp32 => tile_unpack_config(&mut words, layout.a_at),
+        Input::Bf16 => crate::datapath::bf16_chunk_config(&mut words, layout.a_at),
+        Input::Bfp8 => crate::datapath::bfp8_tile_config(&mut words, layout.a_at),
     }
     unpack.extend(config_program(&words));
     unpack
@@ -461,10 +502,11 @@ fn roles_looped(
     debug_assert_eq!(stride as u64 * 16, TILE_SLOT);
     // Each stepped GPR starts a slot before its first tile: the block adds first.
     let back = |units: u32| units.checked_sub(stride).expect("a slot below the arena");
-    let base = |l1: u64| crate::datapath::tile_base_units(l1);
+    let input = formats.input;
+    let base = |slot: u64| crate::datapath::slot_base_units(input.tile().l1(), slot);
 
-    let bf16 = formats.bf16_in;
-    let mut unpack = unpack_prelude(layout, bf16);
+    let bf16 = input.packed();
+    let mut unpack = unpack_prelude(layout, input);
     let set = |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(set_gpr(gpr, v).unwrap());
     set(&mut unpack, UNPACK_STRIDE_GPR, stride);
     if bf16 {
@@ -528,7 +570,7 @@ fn roles_looped(
             _ => {}
         }
         for (gpr, step) in tiles {
-            for c in 0..CHUNKS {
+            for c in 0..input.pieces().0 {
                 unpack.extend(sync::take(s.free, Before::UNPACKER));
                 let mut adds = Vec::new();
                 if c == 0 {
@@ -542,7 +584,8 @@ fn roles_looped(
                 unpack.extend(crate::datapath::unpack_src_chunk_gpr(
                     &adds,
                     CHUNK_GPR,
-                    bf16_chunk(0).0,
+                    input.pieces().1,
+                    piece(input, 0).0,
                 ));
                 unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
             }
@@ -595,7 +638,7 @@ fn roles_looped(
     let mut m = math_prelude(bf16);
     let block = m.len() as u32;
     if bf16 {
-        m.extend(widen_math(operands, s));
+        m.extend(widen_math(operands, input, s));
     } else {
         m.extend(sync::take(s.unpacked, Before::SFPU));
     }
@@ -672,13 +715,14 @@ pub(crate) fn roles_staged(
     let any = Code::plain(vec![tt_isa::sfpu::nop()]);
     let ([unpack, _, pack], [unpack_loops, _, pack_loops]) =
         roles_looped(layout, operands, &any, false, formats)?;
-    let bf16 = formats.bf16_in;
+    let input = formats.input;
+    let bf16 = input.packed();
     let mut m = math_prelude(bf16);
     let mut loops = Vec::new();
     for (code, tiles) in math.iter().filter(|m| m.1 > 0) {
         let block = m.len() as u32;
         if bf16 {
-            m.extend(widen_math(operands, layout.sems));
+            m.extend(widen_math(operands, input, layout.sems));
         } else {
             m.extend(sync::take(layout.sems.unpacked, Before::SFPU));
         }
@@ -728,9 +772,10 @@ fn roles_unrolled(
         (false, None) => n,
     };
     let b_slot = |base: u64, n: usize| slot(base, b_index(n, layout.b_once));
-    let bf16 = formats.bf16_in;
+    let input = formats.input;
+    let bf16 = input.packed();
 
-    let mut unpack = unpack_prelude(layout, bf16);
+    let mut unpack = unpack_prelude(layout, input);
     let mut m = math_prelude(bf16);
     let mut math_loops = Vec::new();
     let mut pack = vec![state_id()];
@@ -747,11 +792,12 @@ fn roles_unrolled(
                 _ => panic!("{operands:?} with no B slots"),
             }
             for at in tiles {
-                for c in 0..CHUNKS {
+                for c in 0..input.pieces().0 {
                     unpack.extend(sync::take(s.free, Before::UNPACKER));
                     unpack.extend(crate::datapath::unpack_src_chunk(
-                        at + c as u64 * CHUNK_BYTES,
-                        bf16_chunk(0).0,
+                        input.tile().image_at(at) + c as u64 * CHUNK_BYTES,
+                        input.pieces().1,
+                        piece(input, 0).0,
                     ));
                     unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
                 }
@@ -793,7 +839,7 @@ fn roles_unrolled(
         if n == 0 {
             let block = m.len() as u32;
             if bf16 {
-                m.extend(widen_math(operands, s));
+                m.extend(widen_math(operands, input, s));
             } else {
                 m.extend(sync::take(s.unpacked, Before::SFPU));
             }
@@ -863,7 +909,10 @@ mod tests {
             (Operands::ColBroadcast, true, false),
             (Operands::Ternary, false, false),
         ];
-        let bf16 = |out| Formats { bf16_in: true, out };
+        let bf16 = |out| Formats {
+            input: Input::Bf16,
+            out,
+        };
         let formats = [Formats::FP32, bf16(Out::Bf16), bf16(Out::Bf16AsFp32)];
         let cases = cases
             .into_iter()
@@ -936,7 +985,7 @@ mod tests {
             .expand()
         };
         let bf16 = Formats {
-            bf16_in: true,
+            input: Input::Bf16,
             out: Out::Bf16AsFp32,
         };
         let cases = [
@@ -947,7 +996,7 @@ mod tests {
             (Operands::RowBroadcast, false, Formats::FP32),
         ];
         for (operands, b_once, formats) in cases {
-            if formats.bf16_in && widened_rows(operands).is_none() {
+            if formats.input.packed() && widened_rows(operands).is_none() {
                 continue;
             }
             let mut sizes = Vec::new();

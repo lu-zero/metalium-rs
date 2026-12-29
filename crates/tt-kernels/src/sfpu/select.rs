@@ -295,6 +295,20 @@ pub fn partial_out_rows(rows: usize) -> Vec<Instruction> {
     p.finish()
 }
 
+/// Both phases' ends in one job, for rows whose every tile one job read ([`fold_rows`], then
+/// [`index_out_rows`]): row `r`'s index as an I32 at `(r, 0)`.
+pub fn fold_index_rows(rows: usize) -> Vec<Instruction> {
+    let mut p = Program::with_policy(LoopPolicy::Unrolled);
+    for [o, ..] in groups(rows) {
+        p.load(LReg::L1, Format::Int32, OUT_ROW + o + 2);
+        p.store(LReg::L1, Format::Int32, C_ROW + o);
+    }
+    let mut all = fold_rows(rows);
+    all.extend(p.finish());
+    all.extend(index_out_rows(rows));
+    all
+}
+
 /// [`index_out`] for `rows` (1..=32) rows: row `r`'s index as an I32 at `(r, 0)`.
 pub fn index_out_rows(rows: usize) -> Vec<Instruction> {
     let mut p = Program::with_policy(LoopPolicy::Unrolled);

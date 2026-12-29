@@ -72,6 +72,10 @@
 //!   replay the host's product bit for bit, what the exchanges move kept in GDDR. **Negative
 //!   control:** card 0's plan with its resident tensors at one offset replays wrong bits.
 //!
+//! * an op one card refuses (its GDDR full at every room up to what the op needs) keeps nothing on
+//!   either, and leaves its operands as they were. **Control:** before the engine freed the other
+//!   card's result, card 0 kept one for each element-wise op card 1 refused.
+//!
 //! The performance contract's BF16 results cannot run here (ttsim packs no BF16): its gate is
 //! silicon's (`silicon_tp_decode`). A BF16 cache by heads is gated here with BF16 rows uploaded.
 
@@ -81,6 +85,7 @@ use burn_tt::tp::TpEngine;
 use burn_tt::{BufferId, Engine, InputPayload, OutputKind, OutputPayload};
 use tt_device::Device;
 use tt_isa::eth::Ethernet;
+use tt_kernels::index::Repeats;
 use tt_kernels::link::Link;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::mesh::Mesh;
@@ -1060,10 +1065,22 @@ fn decode(e: &mut E<'_>, a: Attn, l: &mut Layer, i: &Inputs, in_place: bool) -> 
         )
         .unwrap();
     if in_place {
-        e.scatter_rows_into(l.cache[0], i.rows, whole(k, [1, kvw]), true)
-            .unwrap();
-        e.scatter_rows_into(l.cache[1], i.rows, block(qw + kvw, kvw), true)
-            .unwrap();
+        e.scatter_rows_into(
+            l.cache[0],
+            i.rows,
+            whole(k, [1, kvw]),
+            true,
+            Repeats::LastWins,
+        )
+        .unwrap();
+        e.scatter_rows_into(
+            l.cache[1],
+            i.rows,
+            block(qw + kvw, kvw),
+            true,
+            Repeats::LastWins,
+        )
+        .unwrap();
     } else {
         let mv = BlockMove {
             from: [0, qw + kvw],
@@ -1611,8 +1628,14 @@ fn a_bf16_cache_by_heads_is_one_cards_bit_for_bit() {
             for side in &mut sides {
                 if p == 1 {
                     for (c, v) in side.iter().zip(kv) {
-                        e.scatter_rows_into(*c, i.rows, whole(v, [1, kvw]), true)
-                            .unwrap();
+                        e.scatter_rows_into(
+                            *c,
+                            i.rows,
+                            whole(v, [1, kvw]),
+                            true,
+                            Repeats::LastWins,
+                        )
+                        .unwrap();
                     }
                 } else {
                     for (c, v) in side.iter_mut().zip(kv) {
@@ -2969,5 +2992,101 @@ fn a_held_sum_is_taken_by_the_residuals_add() {
             wrong, want,
             "card 0's half twice, and the add was the oracle's"
         );
+    });
+}
+
+/// Free bytes of each card, nothing queued.
+fn free_bytes(e: &mut E<'_>) -> [(u64, u64); 2] {
+    e.mesh().sync().unwrap();
+    [0, 1].map(|c| e.mesh().card(c).dram_free_bytes_by_channel().unwrap())
+}
+
+/// `op` with card `full`'s GDDR filled but for `room` slots a channel, from none until it fits: each
+/// refusal leaves both cards' free bytes as they were. How many times it was refused.
+fn refused_on_one_card(
+    e: &mut E<'_>,
+    full: usize,
+    what: &str,
+    op: impl Fn(&mut E<'_>) -> Result<Vec<BufferId>, burn_tt::TtError>,
+) -> u32 {
+    use tt_isa::dm::TILE_SLOT;
+    use tt_kernels::tensor::{Elem, TensorError};
+    // What the engine and the sessions keep is made by a run that fits.
+    for id in op(e).unwrap_or_else(|x| panic!("{what}: {x}")) {
+        e.free(id);
+    }
+    let before = free_bytes(e);
+    for room in 0..64 {
+        let (channel, all) = before[full];
+        let channels = all / channel;
+        let mut left = channel / TILE_SLOT - room;
+        let mut filler = Vec::new();
+        let mut run = left;
+        while left > 0 {
+            let card = e.mesh().card(full);
+            match card.empty(32 * (run * channels) as usize, 32, Elem::F32) {
+                Ok(t) => {
+                    filler.push(t);
+                    left -= run;
+                    run = left;
+                }
+                Err(TensorError::OutOfMemory { largest, .. }) => run = largest / TILE_SLOT,
+                Err(x) => panic!("filling card {full}: {x}"),
+            }
+        }
+        let made = op(e);
+        for t in filler {
+            e.mesh().card(full).free(t).unwrap();
+        }
+        let fits = made.is_ok();
+        for id in made.into_iter().flatten() {
+            e.free(id);
+        }
+        assert_eq!(
+            free_bytes(e),
+            before,
+            "{what}, card {full} with {room} slots a channel: bytes kept"
+        );
+        if fits {
+            return room as u32;
+        }
+    }
+    panic!("{what}: 64 slots a channel did not fit it");
+}
+
+#[test]
+fn an_op_one_card_refuses_keeps_nothing_on_either() {
+    with_engine(12, 64, |e| {
+        let (k, n) = (256usize, 1024usize);
+        let x = e.upload(&fractions(1, 32 * n), 32, n).unwrap();
+        let a = e.upload(&fractions(2, k), 1, k).unwrap();
+        let w = e.upload(&fractions(3, k * n), k, n).unwrap();
+        for full in [0, 1] {
+            let sum = refused_on_one_card(e, full, "a sum", |e| {
+                let (y, _) = e.eltwise(tt_kernels::kind::ADD, 0.0, x, Some(x))?;
+                Ok(vec![y])
+            });
+            let product = refused_on_one_card(e, full, "a product", |e| {
+                Ok(vec![e.matmul_dram(a, false, w, false)?.0])
+            });
+            println!("card {full}: a sum refused {sum} times, a product {product}");
+            assert!(sum > 0 && product > 0, "nothing was refused");
+        }
+        // A weight whose split one card refuses is still the weight.
+        let want = bits(&e.download(w).unwrap());
+        let before = free_bytes(e);
+        let slots = |b: (u64, u64)| (b.1 / tt_isa::dm::TILE_SLOT) as usize;
+        for dim in [0, 1] {
+            let segments = [[(k, 32)], [(n, 32)]][dim];
+            let full =
+                e.mesh()
+                    .card(1)
+                    .empty(32 * slots(before[1]), 32, tt_kernels::tensor::Elem::F32);
+            let split = e.place_split(w, dim, &segments);
+            e.mesh().card(1).free(full.unwrap()).unwrap();
+            assert!(split.is_err(), "dimension {dim}: card 1 had no room");
+            assert_eq!(free_bytes(e), before, "dimension {dim}: bytes kept or lost");
+            assert_eq!(bits(&e.download(w).unwrap()), want, "dimension {dim}");
+        }
     });
 }

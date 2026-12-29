@@ -204,61 +204,6 @@ fn the_dst_format_configuration_write_takes_effect() {
     });
 }
 
-/// ttsim does not model Tensix backend soft reset, so this cannot be a simulator
-/// gate.
-///
-/// `SOFT_RESET_0` comes up at `0x0004_7800` — only the five baby RISC-V bits —
-/// and ttsim's handler acts on those alone, rejecting a write that sets any other
-/// bit (`TTSIM_VERIFY(!(data & ~0x47800))`). So the backend is permanently
-/// released there and cannot be held. On silicon, holding bit 10 should make the
-/// Vector Unit's instructions "not start (they might or might not be silently
-/// discarded)", and silent discard is exactly the failure this checks for.
-#[cfg(feature = "silicon")]
-#[test]
-fn a_held_backend_does_not_produce_the_answer() {
-    tt_tests::harness::assert_on_silicon();
-    in_device(|dev| {
-        let w = dev.alloc_window(WindowKind::TwoMib).unwrap();
-        let tile = tile(dev, 2, 3);
-
-        dev.write32(&w, tile, mailbox::OPERAND_A, 3.0f32.to_bits())
-            .unwrap();
-        dev.write32(&w, tile, mailbox::OPERAND_B, 2.0f32.to_bits())
-            .unwrap();
-        dev.write32(&w, tile, mailbox::RESULT, SENTINEL).unwrap();
-        dev.write32(&w, tile, mailbox::THREAD_INDEX, CORE_THREAD)
-            .unwrap();
-        dev.write32(&w, tile, mailbox::DST_ACCESS_FMT, DST_FMT_FP32)
-            .unwrap();
-
-        // Not merely "skip release_tensix_backend": on silicon the backend's
-        // reset state outlives the process that set it, so a tile an earlier
-        // gate released is still released. Hold it explicitly.
-        dev.hold_tensix_backend(&w, tile).unwrap();
-        dev.load_and_start(&w, tile, CORE, firmware::SFPU_MUL, firmware::LOAD_ADDRESS)
-            .unwrap();
-        let outcome = dev
-            .wait_for_status(&w, tile, BUDGET, |s| s == status::DONE)
-            .unwrap();
-
-        match outcome {
-            Ok(_) => {
-                let result = dev.read32(&w, tile, mailbox::RESULT).unwrap();
-                println!("MEASURE held_backend = reached DONE with result {result:#010x}");
-                assert_ne!(
-                    result, EXPECTED,
-                    "the SFPU produced the correct answer while held in soft reset, \
-                     so releasing the backend is not what makes the real test pass"
-                );
-            }
-            Err(e @ WaitError::TimedOut { .. }) => {
-                println!("MEASURE held_backend = {e}");
-            }
-            Err(e) => panic!("unexpected failure: {e}"),
-        }
-    });
-}
-
 #[test]
 fn the_firmware_reaches_done_not_just_running() {
     // `finish` writes RESULT before STATUS, so observing DONE means RESULT is

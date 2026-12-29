@@ -16,6 +16,30 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [Leases on GDDR cost no time](#leases-on-gddr-cost-no-time-2026-12-28-cards-0-and-1) | 2026-12-28 | trace replay and host time an op level with freeing by hand; a Qwen4 step of four layers 7.17 -> 7.16 ms, the same tokens |
+| [Muse Glimmer 1.5 in fewer bits](#muse-glimmer-15-in-fewer-bits-its-mixes-and-what-one-gains-2026-12-27-cards-0-and-1) | 2026-12-27 | 26.2 GB of 28.3 is the smallest within the floors; 18.0 GB (PCC 0.99 on held-out text) misses them (top-1 94.8%), takes 18% off a step of four, and answers tool calls and Python as well as BFP8 but Rust probably worse; BFP4 and BFP2 weights streamed |
+| [A sampled round reads short lists, not every logit](#a-sampled-round-reads-short-lists-not-every-logit-2026-12-28-cards-0-and-1) | 2026-12-28 | Muse Glimmer's round with every slot sampled 73.92 -> **69.28 ms**, greedy ones level; the same tokens a round |
+| [Block-float tiles without header or padding](#block-float-tiles-without-header-or-padding-2026-12-28-cards-0-and-1) | 2026-12-28 | BFP8 1,152 -> 1,088 bytes a tile: Muse Glimmer's round for four users 69.76 -> **68.01 ms** (-2.5%), 0.94 GB a card freed; Qwen4's greedy round -1%, its step level |
+| [A second read-ahead queued behind the first, and what holds the products' reads](#a-second-read-ahead-queued-behind-the-first-and-what-holds-the-products-reads-2026-12-28-cards-0-and-1) | 2026-12-28 | Muse Glimmer's round for four users 72.50 -> **69.63 ms** (-4.0%), twelve layers 29.20 -> 28.53; Qwen4's step +0.2%; alone, the products' reads run at 485 GB/s |
+| [A first chunk of weights read under attention, and what read-ahead can give](#a-first-chunk-of-weights-read-under-attention-and-what-read-ahead-can-give-2026-12-28-cards-0-and-1) | 2026-12-28 | Muse Glimmer's round for four users 73.64 -> **72.52 ms**, twelve layers 29.69 -> 29.10; read-ahead is worth ~5 ms of a round, the present ring at most ~7 more; Qwen4 unchanged |
+| [A draft's filter as one op, and where a Muse Glimmer round's time goes](#a-drafts-filter-as-one-op-and-where-a-muse-glimmer-rounds-time-goes-2026-12-28-cards-0-and-1) | 2026-12-28 | four layers, a round of 8 for four users 23.27 -> 21.03 ms; the whole model 73.6; the round is at about 2.2 times its memory floor: not converged, a structural change is needed |
+| [Equal lists are stored once, and Muse Glimmer attends to half its cache](#equal-lists-are-stored-once-and-muse-glimmer-attends-to-half-its-cache-2026-12-27-cards-0-and-1) | 2026-12-27 | a prompt that fills 262,144 positions 142.3 -> 132.3 s; 0.76 GB a card free with five attended lengths, 0.38 before with four; sharing short lists too made a round 0.9% slower |
+| [Where a Qwen4 round goes: 3,015 ops, held by requests and one unit](#where-a-qwen4-round-goes-3015-ops-held-by-requests-and-one-unit-2026-12-27-cards-0-and-1) | 2026-12-27 | 40 layers over two cards, profiled whole: hyper-connections 35 of 102 ms, 16 ms a card issuing requests, units idle 62%; each op's best sums to 25.8 ms |
+| [A cheaper handoff between a stream's batches](#a-cheaper-handoff-between-a-streams-batches-2026-12-27-card-1) | 2026-12-27 | a wait that finds its result checks nothing else: Glimmer's `gate\|up` 1,275 -> 1,226 us, `down` 732 -> 702, bit for bit; a Qwen4 step of four layers 7.39 -> 7.13 ms |
+| [Room in the profiling images, and the movers' own `memcpy`](#room-in-the-profiling-images-and-the-movers-own-memcpy-2026-12-27-cards-0-and-1) | 2026-12-27 | `profile` `dm_b` 2,552 -> 6,400 bytes free, `dm_nc` 160 -> 2,204; decode steps level to 0.9% faster; a stamped entry 11-14 cycles dearer, a profiled step's times unchanged |
+| [Checking every record's number on a link costs Muse Glimmer nothing](#checking-every-records-number-on-a-link-costs-muse-glimmer-nothing-2026-12-27-cards-0-and-1) | 2026-12-27 | Muse Glimmer's chunk and rounds level; a chained exchange level at 4 KiB and from 64 KiB up, 16 and 32 KiB slower by the benchmark's rhythm |
+| [The mover without its opt-in fast read path](#the-mover-without-its-opt-in-fast-read-path-2026-12-27-card-0) | 2026-12-27 | gathers' reads 0.2-0.8% cheaper, row selects the same; a list of plain one-request reads 7-10 cycles an entry dearer |
+| [A chunk's parts cross between the cards in BFP8](#a-chunks-parts-cross-between-the-cards-in-bfp8-2026-12-27-cards-0-and-1) | 2026-12-27 | Muse Glimmer's chunk of 960 305.7 -> 277.6 ms, a round unchanged; agreement floors held |
+| [A weight stream's sender does not wait for its own results](#a-weight-streams-sender-does-not-wait-for-its-own-results-2026-12-27-cards-0-and-1) | 2026-12-27 | `gate\|up` 1,378 -> 1,282 us, `down` 824 -> 738, bit for bit; Muse Glimmer's chunk of 960 314.7 -> 305.6 ms |
+| [A cache's write is dealt over the units](#a-caches-write-is-dealt-over-the-units-2026-12-26-cards-0-and-1) | 2026-12-26 | rows promised distinct, and joins of whole tiles as tile copies: Muse Glimmer's chunk of 960 337.1 -> 312.8 ms |
+| [SmolLM2-1.7B: which matrices can take BFP4 or BFP2](#smollm2-17b-which-matrices-can-take-bfp4-or-bfp2-2026-12-26-host-and-card-0) | 2026-12-26 | 24 of 96 in BFP4 passes the contract's floors (1.812 -> 1.560 GB) and takes 5% off a decode step; no mix with BFP2 passes |
+| [SmolLM2-1.7B quantized offline to BFP4: what `refine`'s options add](#smollm2-17b-quantized-offline-to-bfp4-what-refines-options-add-2026-12-26-cards-0-and-1) | 2026-12-26 | none beats plain GPTQ: KL 0.074 in order, 0.080 `--equalize`, 0.079-0.124 `--align` |
+| [A link has four transfers under way](#a-link-has-four-transfers-under-way-2026-12-26-cards-0-and-1) | 2026-12-26 | a large exchange 13.5 -> 33.5 GB/s each way; Muse Glimmer's chunk of 960 389 -> 335 ms, round of 8 82.3 -> 80.9, 78.9 with the restore lists |
+| [A trace keeps the list that puts its first programs back](#a-trace-keeps-the-list-that-puts-its-first-programs-back-2026-12-26-cards-0-and-1) | 2026-12-26 | Muse Glimmer's round of 8 for four slots 82.20 -> 80.34 ms, 1.7-1.9 ms at any depth |
+| [What bounds a streamed product: its sender and its chunks, not its base rewrites](#what-bounds-a-streamed-product-its-sender-and-its-chunks-not-its-base-rewrites-2026-12-26-card-0) | 2026-12-26 | Glimmer's `gate\|up` 185 TFLOPS as built, 214 with the sender's reads and multicasts free (`down` 153 -> 187); the kernel's base rewrites left out: no change; a chunk boundary costs the kernel 1.3 us, 0.9 of it the handoff of a batch that does nothing (2026-12-27) |
+| [Two servers' starts from saved traces, weights packed by the strip](#two-servers-starts-from-saved-traces-weights-packed-by-the-strip-2026-12-26-cards-0-and-1) | 2026-12-26 | Qwen4 at 131,072 positions ready in 45 s, Muse Glimmer at 263,040 in 43 s; from empty caches 559 and 803 s |
+| [The wait before a base address, and the instruction prefetchers: both killed](#the-wait-before-a-base-address-and-the-instruction-prefetchers-both-killed-2026-12-26-card-0) | 2026-12-26 | under 1% in a Glimmer and a Qwen4 chunk of four layers; the waits are not needed for the right bits |
+| [Four hazards from the instruction set's documentation](#four-hazards-from-the-instruction-sets-documentation-2026-12-25-card-0) | 2026-12-25 | no speed lost in a Glimmer chunk and step or a Qwen4 step of four layers; scopes left on the flag stack make a remainder wrong |
 | [Qwen4-35B-A3B: a server's start from saved traces](#qwen4-35b-a3b-a-servers-start-from-saved-traces-2026-12-26-cards-0-and-1) | 2026-12-26 | `TT_TRACE_SNAPSHOTS=1`, 131,072 positions: ready in 90 s, not 241; the traces in 7.7 s, not 147.6; the same replies |
 | [A sequence's running state kept by one copy op](#a-sequences-running-state-kept-by-one-copy-op-2026-12-25-cards-0-and-1) | 2026-12-25 | 30 tensors copied in 0.7 ms, not 9.9; Qwen4's 8,192-token prefill with the guessing layer 3,270.7 -> 3,215.6 ms |
 | [A refused capture moves no programs on units that had room](#a-refused-capture-moves-no-programs-on-units-that-had-room-2026-12-25-cards-0-and-1) | 2026-12-25 | Qwen4 at 131,072 positions with the server's block choices: a greedy token 58.31 -> 48.76 ms, a round 127.6 -> 104.6 |
@@ -27,6 +51,8 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Qwen4-35B-A3B: two tokens guessed a round, on by default](#qwen4-35b-a3b-two-tokens-guessed-a-round-on-by-default-2026-12-24-cards-0-and-1) | 2026-12-24 | 40 layers over two cards: a greedy token 52.98 -> 38.08 ms, a sampled one 63.15 -> 40.14; the same agreement with HuggingFace |
 | [Weight streaming: a chunk's products over resident strips of `A`, kept](#weight-streaming-a-chunks-products-over-resident-strips-of-a-kept-2026-12-24-card-0) | 2026-12-24 | Muse Glimmer's four products of a 960-row chunk 4.36 -> 2.85 ms a layer, bit for bit; the whole model's chunk 496.6 -> 403.3 ms on two cards, a 262,144-token prompt 207.6 -> 181.5 s, decode flat |
 | [Muse Glimmer 1.5: a prompt of 262,028 tokens, and a shorter `silu_mul`, kept](#muse-glimmer-15-a-prompt-of-262028-tokens-and-a-shorter-silu_mul-kept-2026-12-24-cards-0-and-1) | 2026-12-24 | 250.4 -> 207.6 s to read it, a chunk past 66,240 positions 1,025 -> 830 ms, a step with four full slots 76.7 -> 73.7 ms; `silu_mul` 423 -> 331 us |
+| [Muse Glimmer 1.5 guesses its tokens](#muse-glimmer-15-guesses-its-tokens-2026-12-26-cards-0-and-1) | 2026-12-26 | a round of 8 for four users 81.4 ms, 3.66 tokens a slot, against 57.1 ms a step; at 262,144 positions 102.7 ms against 73.9; 30 minutes of its server |
+| [Muse Glimmer 1.5: a full prompt is handed to its slot in 0.1 s](#muse-glimmer-15-a-full-prompt-is-handed-to-its-slot-in-01-s-2026-12-26-cards-0-and-1) | 2026-12-26 | four commits at 263,033 positions 9.9 -> 0.25 s: rings put on the cards by the build, the host's copy made as the prompt is read, one op a copy |
 | [Muse Glimmer 1.5: a short prompt goes ahead of the rest of a long one](#muse-glimmer-15-a-short-prompt-goes-ahead-of-the-rest-of-a-long-one-2026-12-26-cards-0-and-1) | 2026-12-26 | under 960 tokens to read, the first token after 1.1 s median, not 26.2; over 8,000, ~99 s, not ~61 |
 | [Muse Glimmer 1.5: earlier conversations from the host's memory, ten minutes of its server](#muse-glimmer-15-earlier-conversations-from-the-hosts-memory-ten-minutes-of-its-server-2026-12-26-cards-0-and-1) | 2026-12-26 | half of the prompt tokens not read again; a follow-up's first text 101.7 -> 33.1 s in minutes 5 to 10 |
 | [Muse Glimmer 1.5 at 256k with streamed weights and the faster attention, and 30 minutes of its server](#muse-glimmer-15-at-256k-with-streamed-weights-and-the-faster-attention-and-30-minutes-of-its-server-2026-12-25-cards-0-and-1) | 2026-12-25 | a prompt of 262,377 tokens 180.7 -> 164.0 s; the server: 168 replies, no hang, no failure, no conversation reused |
@@ -351,6 +377,863 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
 
+## Leases on GDDR cost no time (2026-12-28, cards 0 and 1)
+
+A tensor's handles own its GDDR ([ADR 0010](../adr/0010-a-tensor-holds-its-gddr-until-its-last-handle-drops.md)): what
+that costs against main, where slots were freed by hand. Main `4cc82a01` (A) against the branch at `0479e991` (B),
+card 1, release, AICLK 1,350 MHz, nothing else timed on the host.
+
+| | A | B | Runs |
+|---|---|---|---|
+| `silicon_bench_path::trace_replay_vs_fresh`, replayed, six cases | 7.1-494.8 us of host time an op | each within 0.1 us | A B B A, `1798419605`-`1798419638` |
+| `silicon_bench_path::host_time_per_op`, 18 cases | 25-373 us an op | median +0.04 us; -1.8% to +2.0% a case | A B B A, `1798419586`-`1798419600` |
+| of it, building the op's jobs | | median +0.3 us (+2.6%), made up in queueing them | the same |
+| Qwen4, four layers, a decode step (*P*) | 7.126-7.195 ms | 7.126-7.188 ms (-0.2%) | A B B A A B B A, `1798420930`-`1798421681` |
+| Qwen4, four layers, a prompt of 8,192 tokens | 788-795 ms | 791-804 ms (+0.6%) | the same |
+
+Every Qwen4 run gave the same tokens. Its runs had `TT_QWEN4_LAYERS=4 TT_GEN_MAX_LEN=9216 TT_GEN_CHUNKS=1024
+TT_GEN_PREFILLS=5 TT_GEN_PREFILL_LEN=8192 TT_GEN_SAMPLES=4` and the block choices pinned (`TT_BLOCK_CHOICES`).
+
+**Muse Glimmer still fits its full context** (both cards, *P*, `glimmer_reads_a_prompt_that_fills_its_caches`, one run at `ea978b86`,
+`1798438903`): 0.759 GB free a card and 23 MB on the fullest channel, as before leases (`1798403523`, 0.760 GB and 23 MB). A prompt of
+261,932 tokens took 129.9 s (132.3 s for 261,866) and a round of 8, every slot full, 97.45 ms (98.67 ms). The two runs are a day of
+merges apart, so the times show no loss, not a gain of leases.
+
+## Muse Glimmer 1.5 in fewer bits: its mixes, and what one gains (2026-12-27, cards 0 and 1)
+
+Performance contract, branch `quant/glimmer`. Plain GPTQ to BFP4 and BFP2 (`tt-quant quantize`), 208 stored matrices, 28.309 GB
+in BFP8; every mix measured by one trace on both cards (`tt-quant solve`). GB is the matrices alone.
+
+**On held-out text** (32 texts by 64 positions, 2,048), against the original in F32:
+
+| Goal | GB | BFP8 / BFP4 / BFP2 | PCC | Top-1 | KL |
+|---|--:|---|--:|--:|--:|
+| all BFP8 | 28.309 | 208 / 0 / 0 | 0.99907 | 98.58% | 0.0012 |
+| PCC 0.995 | 24.906 | 176 / 32 / 0 | 0.99501 | 96.24% | 0.0106 |
+| PCC 0.99 | 18.045 | 69 / 138 / 1 | 0.99030 | 93.65% | 0.0255 |
+| PCC 0.98 | 16.408 | 50 / 147 / 11 | 0.98033 | 90.97% | 0.0557 |
+| all BFP2 | 9.436 | 0 / 0 / 208 | 0.88999 | 63.96% | 0.8058 |
+
+**On the prompt set** (`solve --prompts`, the 116 positions of `step398_glimmer::four_sequences`, one position 0.86% of top-1; 22
+mixes in 9 minutes on the cards):
+
+| GB | BFP8 / BFP4 / BFP2 | PCC | Top-1 | KL |
+|--:|---|--:|--:|--:|
+| 28.309 | 208 / 0 / 0 | 0.99982 | 99.14% | 0.0003 |
+| 27.047 | 196 / 12 / 0 | 0.99683 | 99.14% | |
+| **26.183** | **188 / 20 / 0** | **0.99517** | **98.28%** | **0.0027** |
+| 26.050 | 187 / 21 / 0 | 0.99494 | 98.28% | |
+| 25.585 | 183 / 25 / 0 | 0.99419 | 96.55% | |
+| 23.594 | 158 / 50 / 0 | 0.99072 | 97.41% | 0.0083 |
+| 21.192 | 108 / 100 / 0 | 0.98741 | 95.69% | |
+| 19.283 | 83 / 124 / 1 | 0.98607 | 94.83% | 0.0224 |
+| 17.205 | 60 / 143 / 5 | 0.98364 | 94.83% | 0.0248 |
+| 15.914 | 47 / 142 / 19 | 0.95701 | 93.97% | 0.0366 |
+| all BFP2 | 0 / 0 / 208 | 0.83766 | 69.83% | |
+
+- **26.183 GB (-7.5%) is the smallest mix within the contract's floors** (top-1 and top-5 98%, PCC 0.995).
+- **The prompt set is the stricter one here**, the other way round from SmolLM2: the mix that has PCC 0.99501 on held-out text fails
+  the gate itself with 0.99298 and top-1 96.55% (`1798377544`). The PCC 0.99 mix lies between the rows of 19.283 and 17.205 GB.
+- Below about 17 GB, where BFP2 comes in, PCC falls quickly.
+
+**What the 0.99 mix gains** (`silicon_bench_glimmer::glimmer_on_cards`, `TT_GEN_SLOTS=4`, 8,192 positions, medians of the job's two
+passes, one job an arm; the same twelve greedy tokens as the reference in all):
+
+| | BFP8, `1798386578` | mix, `1798387168` | mix, streamed, `1798390891` |
+|---|--:|--:|--:|
+| a step of four | 52.93, 52.98 ms | 43.26, 43.18 | 43.70, 43.48 (**-18%**) |
+| the same, every slot sampled | 54.42, 54.35 | 44.72, 44.55 | 44.91, 44.91 |
+| a chunk of 960 | 309.5, 310.8 | 337.3, 337.2 | **307.1, 300.6** |
+| GDDR free a card | 15.86 GB | 21.02 | 20.94 |
+
+**A narrower weight is streamed too.** `weight_stream::choose` took a BFP8 weight only, so 139 of the mix's matrices went back to
+the blocked product and the chunk took 9% longer. The kernel needed no change. One card, traced, F32 result, each bit for bit
+(`silicon_probe_weight_stream`, `TT_WS_B`), us, blocked -> streamed:
+
+| product, tiles `[M, K, N]` | BFP8 (`1798390256`) | BFP4 (`1798390355`) | BFP2 (`1798390450`) |
+|---|--:|--:|--:|
+| `[30, 208, 624]` | 2,321 -> 1,376 | 1,722 -> 1,282 | 1,703 -> 1,288 |
+| `[30, 312, 208]` | 1,122 -> 826 | 1,062 -> 801 | 979 -> 690 |
+| `[30, 208, 136]` | 567 -> 418 | 463 -> 395 | 432 -> 390 |
+| `[30, 64, 208]` | 290 -> 218 | 276 -> 201 | 265 -> 198 |
+| a layer | 4,300 -> 2,837 | 3,523 -> 2,678 | 3,379 -> 2,567 |
+
+`step445_weight_stream` passes on card 0 (`1798390194`; BFP4 and BFP2, eight small cuts and three captured products over 20 replays)
+and on ttsim, which has no BFP2 product. An earlier run of it was cut off at 120 s with too many cases in one test (`1798389993`).
+
+**Its agreement** (`step398_glimmer::four_sequences`, two cards, a token a step, 116 positions, `1798416102`): top-1 94.83%, top-5 100%, PCC
+0.985204, against floors of 98%, 98% and 0.995. It fails, by about as much as the rows of 19.283 and 17.205 GB said.
+
+**Its answers against BFP8's** (`tt-serve-answers`, one build and one setup for both: four slots of 17,280 positions, guessing on, greedy;
+"only" counts the tasks both were asked and one alone got right; p is McNemar's exact test):
+
+| Tasks, `--effort` | BFP8 right | mix right | only BFP8 | only the mix | p |
+|---|--:|--:|--:|--:|--:|
+| 250 tool calls, medium | 223 | 222 | 4 | 3 | 1.00 |
+| 164 Python functions, medium | 161 | 162 | 0 | 1 | 1.00 |
+| 156 Rust functions, medium | 149 | 142 | 8 | 1 | 0.04 |
+| the same, low | 149 | 143 | 8 | 2 | 0.11 |
+| the first 54 of them, high | 46 | 47 | 2 | 3 | 1.00 |
+
+- **Tool calls and Python are level; Rust probably is not.** Over the three efforts 14 of the Rust tasks go worse with the mix and 4 better
+  (sign test over tasks, p 0.03). The low and high runs were added because of the medium one's result, so the p of all
+  three together is flattering.
+- What the mix gets wrong is mostly a type: 8 of the 16 answers it lost at low and medium effort do not compile for a mismatch.
+- **A start** without saved traces took 11 to 14 minutes on a busy host, up to 220 s of it products whose blocks were timed for the
+  first time; from saved traces 64 s, or 2 minutes with the reset of the cards. BFP8 and the mix used to replace each other's
+  saved traces; each checkpoint now has its own.
+
+**With main merged in** (`4cc82a01`: parts between the cards in BFP8, five lengths; this branch adds only the snapshots' names), both arms again, one
+job an arm, medians of its two passes:
+
+| | BFP8, `1798427225` | mix, `1798426439` |
+|---|--:|--:|
+| a step of four | 52.25, 52.20 ms | 42.94, 42.73 (**-18%**) |
+| the same, every slot sampled | 53.74, 53.77 | 44.34, 44.39 |
+| a chunk of 960 | 268.5, 263.3 | 262.1, 254.0 (-3%) |
+| GDDR free a card | 16.07 GB | 21.18 |
+
+## A sampled round reads short lists, not every logit (2026-12-28, cards 0 and 1)
+
+Performance contract, HiFi2, BFP8 weights, release; Glimmer tensor parallel over two cards, four users, rounds of 8; temperature 1, top-k 64, top-p 0.95; medians, host clock. The bench's runs loaded
+saved traces; those over replies built theirs.
+
+**The change.** The host drew from every logit, 32 rows of 202,048. The card now makes short lists of each row's largest (`tt_kernels::sfpu::candidates`): 99 runs a card's half, four keys and their columns
+for each of a row's eight SFPU lanes, and the largest key each lane left out. Where every key left out is below the k-th largest candidate the lists hold the top k, and the draw is the one every logit gives;
+else the logits are read as before. 0.8 MB a card is read back instead of 12.9.
+
+| | every logit (`eb982ba7`) | short lists |
+|---|--:|--:|
+| whole model, eight replies, sampled | 73.918 ms (`1798473069`) | **69.282** (`1798473536`) |
+| the same, greedy | 68.196 (`1798474448`) | 68.190 (`1798473992`) |
+| whole model, a bench's rounds, sampled (A B B A) | 73.949, 73.743 (`1798472692`, `1798472975`) | 69.837, 69.621 (`1798472787`, `1798472881`) |
+| the same, greedy | 68.410, 68.277 | 68.585, 68.583 |
+| 12 layers, sampled (A B B A) | 38.628, 38.057 (`1798472370`, `1798472490`) | 28.685, 28.855 (`1798472411`, `1798472450`) |
+| the same, greedy | 27.704, 27.915 | 28.075, 27.839 |
+
+- The sampled replies have the same rounds and tokens a round (3.36, 1.95 to 5.35 by text) in both arms.
+- The lists' op is made in every round, drawn or not: 98 us on 99 units (`1798469863`, the version before the key left out was kept). Read back only where a slot draws: read back always, a greedy round was 0.8 ms slower
+  (69.165, 69.338 ms against 68.488, 68.450; `1798468143`, `1798468524`, `1798467743`, `1798468619`).
+- **How often the lists are enough.** Over 200 rows of the F32 model's logits: the top 100 in all, the top 200 in 195. Runs of neighbouring tiles, not every 99th: the top 100 in 79. Without the key left
+  out, a lane with exactly four of the top 64 proved nothing: 4 of 212 rounds of real replies read every logit (`1798470238`), 35 of 64 of the bench's.
+- **A block of keys that no longer fitted.** Attention's blocks are cut on a thread that does not know what a planned capture keeps of L1, and one capture was refused: 256 keys did not fit under `0xe8000`.
+  The session now cuts such blocks shorter (`attention_bounded::shortened`; `step397`'s `blocks_too_long_for_a_captures_arena_are_cut_shorter`).
+- **Gates.** Simulator: `step279`, `step397`'s new test, Burn conformance (nothing unexpected). Cards: `step279` (`1798474905`), `step397` (`1798474915`), `step12_mnist` reduced (`1798474935`), and on two cards
+  `step398`'s four layers (`1798475253`: 24 draws from the lists are those from every logit, all others with another number), long prompt (`1798475393`) and prompt set aside (`1798476050`).
+
+## Block-float tiles without header or padding (2026-12-28, cards 0 and 1)
+
+Performance contract, HiFi2, BFP8 weights, release; Glimmer tensor parallel over two cards, four users, rounds of 8 greedy tokens; medians, host clock.
+
+**The change.** A block-float tile kept a 16-byte header, which no unpacker reads, and 48 bytes of padding after it. Its slot is now its exponents and datums alone: BFP8 1,152 -> 1,088
+bytes, BFP4 640 -> 576, BFP2 384 -> 320. The unpacker's base is 16 bytes before the slot (`TileFormat::image_at`). A read of weights is 5.6% shorter, and a ring holds as many more tiles.
+
+| | before (`91aa8c89`) | after |
+|---|--:|--:|
+| 12 layers, a round (A B B A) | 28.652, 28.456 ms (`1798462440`, `1798462843`) | **27.987, 27.570** (`1798462485`, `1798462802`) |
+| the same, a chunk of 128 (60 runs) | 29.338, 29.265 | 29.121, 29.133 |
+| whole model, eight replies | 69.763 (`1798463340`) | **68.009** (`1798462886`) |
+| GDDR free, a card | 13.714 GB | 14.657 |
+| Qwen4, a decode step (A B B A) | 50.786, 50.905 (`1798463660`, `1798464322`) | 50.712, 50.777 (`1798463797`, `1798464187`) |
+| Qwen4, a greedy round | 92.03, 91.73 | 90.86, 91.12 |
+
+- The replies and the tokens a round (3.78) are the same. Agreement with the F32 model after 7,776 tokens (`1798463503`): top-1 98.96%, top-5 100%, mean PCC 0.99947 over 96 steps.
+- An earlier screen of 1,088-byte slots gave a chunk of 128 -3.0% (`1798458345`, `1798458737`); this pair gives -0.6%.
+- **Gates.** Simulator: every test file that names a block-float format (50), and `step172`, `step173`, `step205`, `step215`, `step216`, `step219`, `step397`, `step49`. Cards: 19 files,
+  103 tests (`1798461733`-`1798461974`), and `step398` on two cards (`1798461981`). `step92` now also checks that a pack leaves the 16 bytes before a tile alone.
+
+**A sampled round is much slower than a greedy one, and slowest in a server.** It reads every logit back, 32 rows of 202,048 (12.9 MB a card), and draws on the host. Twelve layers, every
+slot sampled, timed inside one build (`1798464887` and `1798465203` build their traces, `1798465526` loads saved ones):
+
+| | builds its traces | loads saved ones |
+|---|--:|--:|
+| a greedy round | 27.8, 28.1 ms | 28.0 |
+| a sampled round | **32.8, 32.8** | **38.7** |
+| page faults in the slower card's download | 0 | 3,158 |
+| that download | 4.3-4.6 ms | 9.3-9.5 |
+| the draws | 0.4-0.5 | 0.3-0.4 |
+
+- A download's 12.9 MB are allocated anew each round. In a process that loaded its traces the allocator gives them back to the kernel each time, so every 4 KiB page faults again; the
+  advice to use 2 MiB pages (`huge_zeroed`) does not help there. A server starts from saved traces.
+- About 2.5 ms of a download is the host laying out tiles, on one thread: it deals tile rows to its threads, and the logits are one tile row.
+
+## A second read-ahead queued behind the first, and what holds the products' reads (2026-12-28, cards 0 and 1)
+
+Performance contract, HiFi2, BFP8 weights, release, tensor parallel over two cards, four users, rounds of 8 greedy tokens; medians, host clock.
+
+**The change.** A unit of a one-row blocked product reads two chunks of the next product's weights ahead, a record each, just before it arrives at a barrier. RISCV B held one
+such record: the second made it issue all of the first's reads, two in flight, before the unit arrived. `gate|up` and `o` ended ~31 us late in each layer, `down` ~26. B now
+holds two (`mover.rs`, `PUMP_NEXT`); only a third record waits. Its image grows by 296 bytes.
+
+| | before (`febe8f8e`) | after |
+|---|--:|--:|
+| 12 layers (A B B A) | 29.297, 29.101 ms (`1798454116`, `1798454776`) | **28.530, 28.536** (`1798454425`, `1798454734`) |
+| the same, a chunk of 128 (60 runs) | 29.161, 29.103 | 29.056, 29.327 |
+| whole model, eight replies | 72.504 (`1798455290`) | **69.633** (`1798454818`) |
+| Qwen4, a decode step (A B B A) | 50.905, 50.849 (`1798455749`, `1798456652`) | 51.043, 50.911 (`1798456133`, `1798456518`) |
+| Qwen4, a greedy round | 92.43, 92.14 | 91.46, 91.96 |
+
+- The replies and the tokens a round (3.78) are the same: no arithmetic changed.
+- **Gates.** Simulator: `step215` (the new `a_second_prefetch_waits_behind_the_first` fails on the old firmware), `step216`, `step205`, `step172`, `step173`, `step219`, `step397`,
+  `step268`, `step49`. Cards: `step215` (`1798453618`), `step216` (`1798453621`), `step205` (`1798453628`), `step172` (`1798453638`), `step397` (`1798453643`), `step12_mnist` reduced
+  (`1798453662`), `step398` on two cards (`1798453663`).
+
+**What holds the products' reads.** Not the memory, nor the order of the reads. `silicon_bench_memory::gddr_block_reads` issues a product's reads of its weights with nothing else on the
+card, timed from the last unit's start (card 1; `1798457076`; slots of 1,152 bytes):
+
+| units, columns a unit, tiles a chunk, column | 3 reads in flight | 8 |
+|---|--:|--:|
+| `gate\|up`: 90, 7, 32, 208 | 487 GB/s | 485 |
+| the same, only the first 64 tiles of a column | 481 | 485 |
+| `down`: 52, 4, 64, 208 | 469 | 467 |
+| the same, no wait between chunks, each unit from its own chunk | 472 | 474 |
+| the head: 96, 33, 8, 104 | 500 | 498 |
+
+On `gate|up`, no wait between chunks, other chunk sizes (8, 16, 30 tiles), smaller pieces (4,352 bytes) and other starting chunks all gave 479-499 (`1798456790`, its times
+counted from the last arrival; `1798456951`; slots of 1,088). Until this change the bench counted from the first unit's arrival, which since barriers are split is not when reads start.
+
+In the model `gate|up` reads at ~400 GB/s (profiles `1798451727` with pipeline detail, `1798452740`; four layers):
+
+- **For its first ~28 us it reads nothing.** Its ring holds the two chunks read ahead, and the third is asked for only once `A` has reached the unit for both.
+- After that B is never short of room: a chunk's reads start as soon as the last chunk has landed, ~47 us a chunk. With `A` free the product takes ~30 us less, most of it at the start.
+- **`A`'s delivery is left alone.** Free, it took twelve layers from 29.17 to 25.67 ms (`1798451460`), but that probe also let the reads start before earlier ops had ended. In the op itself it is worth
+  ~30 us a layer, in line with the hand-out's row in [failed-approaches.md](failed-approaches.md).
+
+**Where a layer's time goes** (profile `1798452740`, one layer, 1,035 us with stamps): the card reads 317 MB, 306 GB/s on average. `gate|up` 308 us, `down` 224, `q|k|v` 77, `o` 44; the other ops ~380. From
+`q|k|v`'s end to `o`'s start, ~210 us, it reads 21 MB, 100 GB/s.
+
+**A BFP8 tile is 5.6% padding.** It holds 1,088 bytes of data in a slot of 1,152: a 16-byte header, which the unpacker steps over and does not read, and 48 bytes to the next multiple of 64. Every
+weight read carries it: 0.9 of the 16.2 GB a round.
+
+## A first chunk of weights read under attention, and what read-ahead can give (2026-12-28, cards 0 and 1)
+
+Performance contract, HiFi2, BFP8 weights, release, tensor parallel over two cards, four users, rounds of 8 greedy tokens, 8,192 positions unless said; medians, host clock.
+
+**What read-ahead can give.** Weights made free (their gathers skip `B`; `A` is still read; timing only), blocks pinned with `TT_BLOCK_CHOICES`:
+
+| a round | 4 layers | 12 layers | a layer more | 52 layers, by the slope |
+|---|--:|--:|--:|--:|
+| no read-ahead (`TT_BUSY_PREFETCH=0`) | 21.12 ms (`1798440629`) | 30.76 (`1798440836`) | 1.21 | 79 |
+| as built | 20.89, 20.65 (`1798440595`, `1798440761`) | 29.71 (`1798440790`) | 1.12 | 74 |
+| each product's first chunk free | 19.93 (`1798440662`) | | | |
+| its first two free, all the ring holds | 18.75 (`1798440696`) | 26.72 (`1798440880`) | 1.00 | 67 |
+| every chunk free | 13.66 (`1798440729`) | 18.85 (`1798440924`) | 0.65 | 45 |
+
+- Read-ahead is worth about 5 ms of a whole round. The 0.4 ms below came from one run of four layers. The present ring can give at most about 7 more, and the other 22 are in later chunks.
+- Every blocked product of a round read two chunks ahead but `o`, whose ring attention's slots reached (planned tops 0xa7400 and 0xfc900; `o`'s halves begin at 0x72400 and 0xb9200).
+
+**The change.** The first chunk of a one-row product now lies in the upper half of its ring, and `attention_bounded` keeps a block that has a unit to itself in the arena's
+first two thirds. `o` then reads its first chunk under attention: 79-98 -> 66-69 us a layer (profiles `1798443789`, `1798443897`, `1798446132`). Attention with 224 keys a block, not 384: 81-84 -> 66-68 us in
+three layers, 157 -> 166 in the fourth.
+
+| | before | after |
+|---|--:|--:|
+| 12 layers (A B .. B A) | 29.65, 29.74 ms (`1798445798`, `1798446023`) | **29.13, 29.08** (`1798445846`, `1798445983`) |
+| the same, blocks of at most 192 keys | | 29.40, 29.01 (`1798445894`, `1798445942`) |
+| whole model, eight replies | 73.64 (`1798448302`) | **72.52** (`1798447842`) |
+| Qwen4, a decode step | 50.83, 50.87 (`1798448465`, `1798449398`) | 50.91, 50.92 (`1798448879`, `1798449265`) |
+
+- **Accuracy.** Shorter blocks add up in another order, so replies differ: three of the eight part from those written a token at a time elsewhere than before, one sooner by far (`lru`, 98 tokens
+  of 256, not all) and one later (`extract`, all 256, not 102). Against `transformers`, 116 positions: top-1 and top-5 100%, PCC 0.99969 a token a step and eight at a time (`1798449662`).
+- Tokens a round went from 3.52 to 3.78 with the text of the replies, not with the change.
+- **Alone, neither half gained.** The second chunk read ahead on two thirds of `o`'s refused units, the first not: 29.65 against 29.50 ms (`1798442245`-`1798442515`). The halves swapped, attention
+  as it was: 29.54 against 29.72, the runs overlapping (`1798443234`-`1798443496`): only the drafter's `o` had room. Four reads in flight, not two: 29.56 against 29.54 (`1798443554`-`1798443681`).
+- **Gates:** `step397` (`1798446709`), `step216` (`1798446710`), `step12_mnist` reduced (`1798446716`), `step398` on two cards (`1798446728`, `1798447174`, `1798447376`, `1798449662`).
+
+## A draft's filter as one op, and where a Muse Glimmer round's time goes (2026-12-28, cards 0 and 1)
+
+Performance contract, HiFi2, BFP8 weights, release, tensor parallel over two cards, four users, rounds of 8 greedy tokens unless said; medians, host clock.
+
+**The draft's filter.** Around every sublayer the draft filters its rows by two taps, a coefficient a column and one a group of 16 columns. Composed, that was a product
+to repeat each coefficient over its group, a selection of rows and three element-wise ops. `burn_tt::grouped_filter` is all of it, with the two shards' parts summed before
+and the residual added after. It is not bit for bit the ops composed; `step483_grouped_filter` holds it to its programs bit for bit and to a derived bound in f64.
+
+**A norm's hub in two halves.** `sum_norm_add`'s hub added up all 35 parts of a wide stream while the other units waited. Two hubs now take half the rows each: the same bits.
+
+| | before | after |
+|---|--:|--:|
+| four layers, the filter (A B B A) | 23.235, 23.306 ms (`1798417926`, `1798418348`) | **21.033, 21.026** (`1798417551`, `1798418304`) |
+| the same, every user sampled | 28.17, 28.11 | 25.96, 25.60 |
+| `sum_norm_add` alone, 1 / 4 / 8 / 16 / 32 / 128 / 960 rows, us (card 1) | 57.1 / 61.3 / 62.4 / 59.9 / 64.1 / 76.1 / 267.0 (`1798413441`) | 51.6 / 55.2 / 55.9 / 54.0 / 60.2 / 74.5 / 267.9 (`1798414330`) |
+| whole model, eight replies: hubs in two halves and the filter composed, then the filter as one op and the hubs whole | 75.89 ms (`1798424064`) | 73.97 (`1798423588`) |
+| whole model, both, merged with main | | **73.64** (`1798438419`) |
+
+The whole model was timed once a build, and main without either change was not. A chunk of a prompt is unchanged. All eight replies part from the ones written a token at a time where they did before.
+
+**Where a round's time goes,** four layers, the filter still composed, the hubs in halves:
+
+| | ms |
+|---|--:|
+| as built, ten runs | 22.71-23.04 |
+| its reads, 5.71 GB a card at 487 GB/s | 11.7 |
+| the products' reads free (`probe_skip_block_gathers`; timing only) | 13.94, 14.21 (`1798429906`, `1798429970`) |
+| the check's head norm and rotation free | 22.63 (`1798426293`) |
+| its casts and cache writes free too | 22.55 (`1798426331`); with the reads free as well 13.89 (`1798429941`) |
+| no read-ahead of weights | 23.18 (`1798426369`) |
+
+- 281 of the 423 ops read under 2 MB each and take 6.2 of the 23.2 ms the ops add up to, 26.5% (profile `1798419711`).
+- **Twelve layers:** 31.85 ms as built, 18.58 with the products' reads free (`1798437170`, `1798437224`). A layer more is 1.13 ms, and 0.56 with its reads free. Its reads
+  need 0.66 (322 MB), so reads and the rest run almost one after the other: about 0.1 ms is hidden.
+- By the same slopes the whole model is 76.9 ms as built (75.9 measured) and about 41 with every read free: the ceiling of any better overlap.
+- **Not converged.** The round is at 2.0 times its floor here and about 2.2 for the whole model, and small ops take over a quarter. No single op's tuning closes that.
+  (Measured again since, above: read-ahead is worth about 5 ms, and with every weight free the slope gives 45.) The next step is structural: [plan](../plans/glimmer-read-overlap.md).
+
+**Products on units of their own gain nothing** ([row](failed-approaches.md#decode-products-of-a-few-rows)). The first runs showed a loss of 3-4% that was not the idea's: their block did
+not fit in L1, and the product took the single-tile path (305 us, not 90). The run's output says so (`no such blocked product`).
+
+## Equal lists are stored once, and Muse Glimmer attends to half its cache (2026-12-27, cards 0 and 1)
+
+Performance contract, 52 layers, four slots of 263,040 positions, chunks of 128 and 960, rounds of 8. A pass attends to the shortest length
+that holds its positions, and each length is a trace. The lengths were quarters of the cache, so a chunk past 66,240 read the keys of all 263,040.
+Lengths above 96 Ki are now halves: 131,520 is one more. Its traces did not fit until equal lists of a unit's traces were stored once
+([traced-execution.md](../guide/traced-execution.md), "Equal long sections").
+
+| `glimmer_reads_a_prompt_that_fills_its_caches`, medians, one run each | five lengths, lists shared (`1798403523`) | four lengths (`1798375148`) |
+|---|--:|--:|
+| the prompt | **132.3 s**, 261,866 tokens | 142.3 s, 261,937 tokens |
+| a chunk of 960 from 0 | 291 ms | 294 ms |
+| from 17,280 to 69,120 | 344-355 ms | 353-382 ms |
+| from 69,120 to 131,520 | **423-450 ms** | 553-579 ms |
+| past it | 569-593 ms | 568-590 ms |
+| a round of 8, every slot full | 98.67 ms | 98.63 ms |
+| GDDR free a card, and on the fullest channel | 0.760 GB, 23 MB | 0.378 GB, 1 MB |
+
+- **What changed between them.** The left run also has #194 (each record's number checked on a link) and #323. The plan on dummy cards gave
+  the free GDDR of both runs to the megabyte. A round at a position between 66,240 and 131,520, which reads the shorter length too, was not timed.
+- **Which lists to share.** All of them saved the most but made a round slower; only those of more than 32 entries (half a fetch) keep 79% of
+  the saving at no cost. 16 layers, lengths 17,280 and 4,800 of 66,240, a round of 8 at 3,000 positions, two runs an arm in mirrored order:
+
+| shared | a round, ms | a chunk of 960, ms | GDDR freed a card | runs |
+|---|--:|--:|--:|---|
+| none | 37.12, 36.93 | 114.9, 115.9 | - | `1798388502`, `1798389714` |
+| all | 37.34, 37.36 (+0.9%) | 115.0, 115.3 | 338 MB | `1798388941`, `1798389585` |
+| **more than 32 entries** | 36.96, 37.06 | 114.8, 114.8 | 266 MB | `1798389069`, `1798389456` |
+| more than 64 | 36.89, 36.97 | 114.8, 114.6 | 109 MB | `1798389199`, `1798389328` |
+
+  Why short ones cost was not measured; they are many, and shared they no longer lie one behind another in the unit's own region.
+- **Gates.** `step482_shared_sections` (`1798400254`) and `step471_trace_snapshot` (`1798400261`) on card 0; `step474`, `step147`, `step448` and all six of
+  `step398_glimmer` on both cards. Freeing the lender's region early makes the first of them fail.
+
+## Where a Qwen4 round goes: 3,015 ops, held by requests and one unit (2026-12-27, cards 0 and 1)
+
+`silicon_bench_models::qwen4_pipeline_generation_on_cards`, release, performance contract, commit `010ca284`, 4,096 positions, a 64-token
+prompt, chunks of 64, block choices pinned to the first run's. Two runs without the profiler and nine with it, one after another. The
+tables, the settings and a cut of the profile are in the [model's folder](../../crates/tt-models/src/qwen4/benchmarks/README.md).
+
+| ms | `1798392827` | `1798396884` |
+|---|--:|--:|
+| a greedy token | 38.61 | 38.29 |
+| a greedy round: guesses, card 0, card 1 | 95.76: 9.92, 43.01, 42.78 | 94.77: 9.89, 42.11, 42.75 |
+| a sampled token | 40.71 | 40.49 |
+
+| Profiled (`1798394208`) | ops | ms | sum of each op's best, ms |
+|---|--:|--:|--:|
+| card 0's pass | 1,403 | 45.73 | 10.50 |
+| card 1's pass | 1,386 | 46.68 | 11.71 |
+| the guesses | 226 | 9.81 | 3.58 |
+
+- **By part, both passes:** hyper-connections 35.2 ms (1,429 ops, best 7.7), routed experts 15.1, DeltaNet's rule 13.1, attention 7.4.
+- **By cause, card 0** (`1798397069`): 15.6 ms issuing requests, 1.3 waiting for memory. A gathered read costs 299 cycles, an indexed one
+  1,084, an L1 move 361. An estimate from counts at an idle card's rates gave 8.4 ms, about half.
+- **By deal:** units idle 62%. The norm's statistic (43 ops, 2.37 ms on the slowest unit, 0.31 on the median) and the router's top-k
+  (20 ops, 1.41 against 0.11) are always held by unit 0.
+- **Arithmetic** (`1798395019`, `1798397683`): FPU busy 2%, all arithmetic 7%, packer 1% of the time units have a share of an op.
+- **Not measured:** the fused `hyper_write_norm` and `hyper_read_mix` on three rows; they run only from 32.
+
+## A cheaper handoff between a stream's batches (2026-12-27, card 1)
+
+Three quarters of a chunk boundary was the [batch handoff](#a-chunk-boundary-taken-apart-2026-12-27-card-0): each role waited for its slot, handed it on and met
+the other two, and every one of those waits began with the full peer check. Now a wait looks for its result first and checks its peers only while it has
+none, and the poll that meets the other roles also reads whether the next slot is there (`dataflow::Turns`). A run checks its peers once, before its
+first kernel ([why](streaming-dataflow-architecture.md#failure)).
+
+Release, safe images, one binary a firmware on one tree (main `a10ab4b4`), traced, the performance contract's formats. **Steps:** the first poll reads only the abort word;
+the same with the roles' meeting as above; the whole change.
+
+`silicon_probe_weight_stream::what_bounds_a_stream`, medians of 7, there and back, two processes a firmware (`1798407595` to `1798407684`, order A 3 1 2 2 1 3 A), means in us:
+
+| | main | 1: abort word | 2: and the meeting | 3: the change |
+|---|--:|--:|--:|--:|
+| `gate\|up`, `[960, 6656] @ [6656, 19968]`, as built | 1,278.9 | 1,243.7 | 1,233.9 | **1,221.8** (-4.5%) |
+| the same, each unit with its own `B` | 1,178.8 | 1,136.7 | 1,076.3, one of four 934 | 1,117.8 |
+| `down`, `[960, 9984] @ [9984, 6656]`, as built | 732.6 | 705.9 | 705.5 | **695.5** (-5.1%) |
+| the same, each unit with its own `B` | 653.9 | 632.9 | 626.6 | 622.3 |
+| a boundary of `gate\|up` alone (cut) | 1.28 | 1.01 | not used | **0.89** |
+| an empty batch in it | 0.95 | 0.78 | not used | **0.75** |
+
+- As built and cut the products are the blocked ones' bit for bit. The as-built runs of main and of the change agree within 1%.
+- 200 -> 209 TFLOPS for `gate|up`, 174 -> 184 for `down`.
+- More than half of the gain is the first step's: 35 of 57 us, and 27 of 37.
+
+**Qwen4, four layers**, cache 9,216, one pinned set of block choices, A B B A A B B A, host clock, medians of 124 steps:
+
+| | main (`1798407726`, `1798408092`, `1798408190`, `1798408487`) | the change (`1798407863`, `1798407997`, `1798408289`, `1798408388`) |
+|---|--:|--:|
+| a decode step, ms | 7.420, 7.374, 7.392, 7.362 | **7.204, 7.117, 7.094, 7.115** (-3.4%) |
+| a prefill of 8,192 tokens, ms | 821, 848, 851, 832 | 786, 797, 847, 829 |
+
+The tokens are the same in all eight. The prefills overlap, so nothing is claimed for them.
+
+**The merged build is a little behind the measured one.** The code was tidied after these runs. Nine of its ten images are the same bytes; `role_t0`'s normal image has other
+register allocation (8 bytes more). Against main again, A B B A (`1798411334`, `1798411351`; `1798411340`, `1798411346`): `gate|up` 1,274.8 -> **1,225.6** us (-3.9%),
+`down` 732.2 -> **701.8** (-4.2%). Qwen4 was not run again with it.
+
+**Gates of the merged build:** 116 on ttsim with the normal images and the same with the `profile` ones; on cards 15 and the profile mode's 9 on card 1 (`1798411357`,
+`1798411467`), 14 with both cards held (`1798412423`), `step60_streaming`'s 17, failures included, on card 0 (`1798412495`).
+
+**The check before the first kernel must stay.** Without it two of `step60_streaming`'s failure gates left tiles wedged on ttsim: a role started a kernel whose
+peers had refused, and nothing cancels a kernel.
+
+## Room in the profiling images, and the movers' own `memcpy` (2026-12-27, cards 0 and 1)
+
+The `profile` images of the movers were nearly full. The code that only they have now lies in calls out of the list loop, an op is looked up in one
+table instead of four `match`es, and what a counter table may name is a bit table ([how](silicon-operating-notes.md#riscv-bs-image-budget)).
+Every image has its own small `memcpy` and `memset`. Main `ecbd5852` against the branch on it.
+
+| free bytes of the slot | main | now |
+|---|--:|--:|
+| `dm_b`, `profile` | 2,552 | **6,400** |
+| `dm_nc`, `profile` | 160 | **2,204** |
+| `dm_b`, normal | 11,508 | 11,992 |
+| `dm_nc`, normal | 4,680 | 5,400 |
+
+**Normal images, card 1, A B B A**, release, traced, performance contract, one pinned set of block choices a model:
+
+| a decode step, ms | main | now | |
+|---|--:|--:|--:|
+| Qwen4, 4 layers (`1798383685`, `1798390373`; `1798387031`, `1798389843`) | 7.434, 7.436 | 7.460, 7.392 | -0.1% |
+| SmolLM2-1.7B after 32 tokens (`1798386182`, `1798390473`; `1798387983`, `1798389951`) | 7.481, 7.573 | 7.458, 7.461 | -0.9% |
+| the same after 1,000 | 14.083, 14.082 | 13.991, 14.006 | -0.6% |
+
+- SmolLM2's 1,000-token prompt is level (189.7 against 188.5 ms). Qwen4's prefill of 8,192 tokens is too noisy to compare: 833 and 809 ms against 817 and 915, and the
+  915 waited 25 ms for the host's first rows where the others waited 11-13.
+- Reads (`1798391255`, `1798391591`; `1798391365`, `1798391476`: a list's plain reads; `1798391257`, `1798391592`; `1798391366`, `1798391477`:
+  the shipped records): plain reads of 64 B to 4 KiB within 0.3%, `SELECT_ROWS` level to 1.0% cheaper, `GATHER_INDEXED` 0.4-2.2% cheaper.
+- An earlier main gave the same order on both cards. There, an op looked up in the table in the **normal** images too gave less than the small copies alone
+  (SmolLM2 -1.2% and -0.1% against -1.7% and -0.8%), so they keep the `match`.
+
+**Profile images, card 1** (`1798377197` to `1798377213`): a stamp is a call now, ~28 cycles where it was ~13.
+
+- With the entries' stamps off an entry costs the same or less (a 64-byte read 225.2 -> 224.1 cycles, a 2-word copy 388.9 -> 384.8, `WAIT` 207 -> 192), with
+  them on 11-14 more. The benches that stamp each entry show it: a list of plain reads 197 -> 224 cycles a read, GDDR writes up to 16 KiB +5.5-6.7%.
+- **A profile reads the same.** Qwen4's step of four layers in the profile mode (`1798391702`, `1798393270` against `1798392107`, `1798392505`): 251 of 251 ops
+  timed, 7.70 and 7.65 against 7.70 and 7.69 ms on the card, each of the six largest groups of ops within 1.5%.
+- `GATHER` records are level (+0.3%). A 2,112-byte tile read is now 201 cycles at a cap of 8 reads and 191 at 64 (`1798377199`); it was 214 (`1795909023`).
+
+**A cheaper `GATHER` is not worth building for decode.** With `A`'s gathers skipped, a Qwen4 step of four layers takes 7.40 ms against 7.43-7.64 (`1798335751`),
+a SmolLM2 step 7.525 against 7.55-7.565 (`1798335896`). Products alone gain 14-56% from free gathers, so a model bound by one could.
+
+## Checking every record's number on a link costs Muse Glimmer nothing (2026-12-27, cards 0 and 1)
+
+Every session numbers its transfers from a random start, and E1 takes only the record or acknowledgement that is next
+([multi-card.md](../guide/multi-card.md)). Main against that, B A A B, release. Exchanges are F32, traced, both cards sending, medians
+in us; `[1, n]` rows are links of one chain with nothing between them.
+
+| exchange | main (`1798370505`, `1798370546`) | checked (`1798370519`, `1798370532`) |
+|---|--:|--:|
+| 4 KiB | 3.92, 3.93 | 3.92, 3.98 |
+| **16 KiB** | **5.47, 5.49** | **8.05, 8.05** |
+| **32 KiB** | **8.05, 8.04** | **10.20, 10.29** |
+| 64 KiB | 9.12, 9.12 | 9.16, 9.16 |
+| 128 KiB | 13.41, 13.40 | 13.36, 13.36 |
+| 256 KiB | 17.26, 17.28 | 17.27, 17.25 |
+| 1.6 MiB | 66.2, 71.8 | 70.2, 69.6 |
+| 6.1 MiB | 193.9, 197.9 | 194.1, 193.2 |
+| 12.2 MiB | 367.5, 371.9 | 362.5, 362.9 |
+
+| Muse Glimmer, 52 layers, performance contract | main (`1798352035`, `1798362446`) | checked (`1798352515`, `1798362266`) |
+|---|--:|--:|
+| a chunk of 960 rows | 319.8 ms | 318.3 ms |
+| a round of 8 tokens a slot, greedy | 78.33 ms | 78.30 ms |
+| the same, every slot sampled | 83.65 ms | 83.65 ms |
+
+Means of two runs. The model ran before main's mesh became a ring (#310 to #315); the E1 firmware is the same since, and the exchanges
+above are from after it.
+
+- **16 and 32 KiB follow the benchmark's rhythm, not the checks' cost.** A chain at these sizes settles into one of two periods. Main's own
+  image with its window loop laid out together and no check in it takes the slow one, too: 8.10 and 8.12 us at 16 KiB, 10.42 and 10.34 at
+  32 (`1798345550`, `1798345591`). Leaving out either half of the checks did not bring the fast one back (`1798341565` to `1798341606`).
+  What sets the period is not known. **Glimmer does not test this size**: a row of its hidden state is 104 tiles, so its exchanges are
+  larger. Work that waits on one exchange of 16 or 32 KiB after another could lose up to 2.6 us on each.
+- **A window's place by mask, not by remainder.** Numbers from a random start are large, and a remainder of a large number is slow on E1:
+  with `%`, 64 KiB took 9.55-9.60 us and 6.1 MiB 207.7-210.1 (`1798341523`, `1798341648`), with the mask 9.12-9.16 and 193.5-193.9
+  (`1798345522`, `1798345619`).
+
+## The mover without its opt-in fast read path (2026-12-27, card 0)
+
+`dm::READ_FAST`, `noc::ReadBatch` and `niu::Batch` deleted: B issues every read one way, the one that was the default. The
+default path before (`ec319cd6`) against after (`24a0b214`), three release runs each, the after runs first, not
+interleaved; medians of the three. Before: `1798347787`, `1798347892`, `1798347996`. After: `1798347032`, `1798347136`,
+`1798347240`.
+
+`silicon_probe_read_cost::shipped_records`, cycles a read at 1,350 MHz:
+
+| Record | Units | Cap 8, before -> after | Cap 32, before -> after |
+|---|---:|---:|---:|
+| `GATHER_INDEXED`, 1,152 B | 1 | 161.2 -> 160.1 | 151.4 -> 150.5 |
+| | 8 | 163.8 -> 162.6 | 154.0 -> 153.1 |
+| | 32 | 164.9 -> 164.3 | 155.5 -> 154.2 |
+| | 120 | 408.1 -> 407.0 | 419.4 -> 418.7 |
+| `SELECT_ROWS`, 64 B | 1 | 196.7 -> 197.2 | 187.1 -> 187.4 |
+| | 8 | 197.4 -> 196.9 | 187.8 -> 187.7 |
+| | 32 | 197.9 -> 198.1 | 188.8 -> 188.7 |
+| | 120 | 251.3 -> 252.9 | 351.4 -> 350.9 |
+
+`silicon_perf::mover_read_shapes`, a list of plain `READ` entries on one unit:
+
+| List | Before | After |
+|---|---:|---:|
+| 256 x 64 B | 87.0 us | 88.9 us |
+| 256 x 4 KiB, one port | 87.4 us | 89.0 us |
+| 256 x 4 KiB, three ports | 87.6 us | 88.9 us |
+| 256 x 4 KiB, all channels | 87.6 us | 89.0 us |
+| 64 x 16 KiB, one port | 30.0 us | 30.0 us |
+| 16 x 64 KiB, all channels | 15.9 us | 15.9 us |
+
+A plain entry of one request costs 7-10 cycles (5-7 ns) more, in every run. The code it runs lost a branch and gained
+nothing, so where the code now lies in the instruction cache is the likely cause; that was not tested. No model was timed.
+
+## A chunk's parts cross between the cards in BFP8 (2026-12-27, cards 0 and 1)
+
+Performance contract. Two tensor-parallel shards each make a part of `o`'s and `down`'s result, two exchanges a layer. In a chunk of 960
+rows of Muse Glimmer 1.5 the parts were BF16; now the streamed product packs them as BFP8, they cross so, and `sum_norm_add`
+reads them so. The sum and the stream stay F32. It is a field of the model's formats (`Storage::parts`), so the other arm is the same code with
+`None`.
+
+| 52 layers, four slots of 8,192, medians, ABAB | BFP8 (`1798362647`, `1798363562`) | BF16 (`1798363110`, `1798363727`) |
+|---|--:|--:|
+| a chunk of 960 rows (32 a run) | **277.2, 278.1 ms** (-9.2%) | 303.6, 307.7 ms |
+| a round of 8 tokens a slot, greedy (BF16 in both) | 78.44, 78.34 ms | 78.34, 78.32 ms |
+
+- **More than was predicted.** A screen of eight layers with shortened transfers, before anything was built, said 63.3 -> 60.8 ms (`1798352930`, `1798349410`;
+  `1798352765`, `1798353043`), 16-17 ms over 52 layers; the whole change gives 28. It also halves the parts' writes and reads in GDDR, which the
+  screen left whole. The gain was not split by op.
+- **Bits.** A product's BFP8 result is its F32 result converted, bit for bit (`step445_weight_stream`, `1798354145`); four layers give the same
+  logits with the products streamed and blocked (`step398_glimmer::a_chunk_s`, `1798363889`).
+- **Agreement** (`step398_glimmer::four_sequences`, `1798363889`, 116 positions after prompts read by the chunk of 960): a token a step top-1 100%,
+  top-5 100%, PCC mean 0.999685 (least 0.994070); eight at a time 100%, 100%, 0.999691 (least 0.994772).
+  With BF16 parts (`1798341710`) it was 99.14%, 100%, 0.999774 (least 0.995729) and 99.14%, 100%, 0.999797 (least 0.997757): the rounding costs
+  about 0.0001 of the mean correlation, and one top-1 token in 116 is no evidence either way.
+- **After a long text** (`silicon_glimmer_agreement`, `1798374110`; 7,776 tokens, 7,680 read by the chunk of 960 and the last
+  96 a step each, against the F32 model on the host): the steps, top-1 98.96%, top-5 100%, PCC mean 0.999465 (least 0.993544); the same steps after only the text's last
+  1,920 tokens 100%, 100%, 0.999695 (least 0.998237); the chunks' last rows, 8 positions, 100%, 100%, 0.999366 (least 0.998133). The
+  one top-1 miss is between two tokens 0.023 apart in the reference. BF16 parts were not run at this length.
+- **Gates.** 60 on card 0 (`1798367252`), 27 on both cards (`1798368846`), `step399` (`1798354245`).
+- **Not a round's.** Its products have one tile row, are not streamed and do not pack BFP8; a screen put the gain at ~1 of 78 ms.
+
+## A weight stream's sender does not wait for its own results (2026-12-27, cards 0 and 1)
+
+Contract: performance's formats (BF16 `A`, BFP8 `B`, HiFi2); the bits are the blocked product's, eager and replayed. A streamed product's
+kernels alone, `B` never read, take 1,210 us of `gate|up`'s 1,378 and 680-690 of `down`'s 824 (`1798326753`, `1798326766`): the senders held
+the rest back, twice.
+
+- **A refill waited for a whole batch.** A sender multicasts chunk `c + 1` at the head of batch `c`'s scatter, and refills that ring slot three
+  chunks later. `streaming_segments` saw a gather land on what an earlier scatter reads and waited (`op::RELEASED`) until that batch was packed
+  and written. The transfer stream's reserve, in the same gather, already says the send is acknowledged. The batch is now waited for only where
+  no reserve covers the send, or where the refill lands on its results (`session::BatchTouch`).
+- **The mover walked a by-column `GATHER` at ~0.4 us a read.** The sender's reads are now plain `READ` entries (`weight_stream::column_reads`).
+
+| us, traced, card 1 | before (`1798326903`) | the first alone (`1798327534`) | both (`1798327860`) |
+|---|--:|--:|--:|
+| `gate\|up` `[30, 208, 624]` | 1,377.6 | 1,353.7 | **1,281.7** |
+| `down` `[30, 312, 208]` | 824.4 | 806.9 | **738.2** |
+| `q\|k\|v\|gate` `[30, 208, 136]` | 419.7 | 407.8 | **400.0** |
+| `o` `[30, 64, 208]` | - | 216.9 | 219.5 |
+
+| Muse Glimmer 1.5, eight layers over two cards, medians, ABAB | before (`1798333237`, `1798333874`) | after (`1798333554`, `1798333927`) |
+|---|--:|--:|
+| a chunk of 960 rows | 65.09, 64.55 ms | **63.61, 63.67 ms** (-1.8%) |
+| a round of 8 tokens a slot | 28.36, 28.12 ms | 28.06, 27.94 ms |
+
+Four layers on the card's clock (`1798331980`): `gate|up` 1,463 -> ~1,325 us, `down` 957 -> 909, `q|k|v|gate` 442 -> 414, the chunk 34.47 -> 33.58 ms.
+
+| The whole model, 52 layers, four slots of 8,192, medians, ABBA | before (`1798338416`, `1798339490`) | after (`1798338874`, `1798339328`) |
+|---|--:|--:|
+| a chunk of 960 rows (32 a run) | 316.5, 312.9 ms | **306.0, 305.2 ms** (-2.9%) |
+| a round of 8 tokens a slot, greedy | 78.44, 78.34 ms | 78.33, 78.36 ms |
+
+One earlier run of the change had said 312.1 ms (`1798329320`), against 312.8 before it on another day (`1798323469`): a chunk's median moves by a
+few ms from run to run, so a gain of 3% needs the arms in turn.
+
+What is left of the kernels' time over the arithmetic is at a subblock's end: the partial's load and the pack, about a third. What did not
+work: [failed-approaches.md](failed-approaches.md), "Weight streaming's senders".
+
+**A latent fault, fixed.** With all of `K` in one chunk and several subblocks a unit, the packer, two chunks ahead of NC, writes a result over one
+not yet sent. No product of Glimmer's is cut so; the builder now refuses it and `choose` takes two chunks.
+
+## A cache's write is dealt over the units (2026-12-26, cards 0 and 1)
+
+A profile of Muse Glimmer's chunk (four layers, `1798320216`) had ops far above what their bytes need, on few units or a datum at a time:
+
+- **The cache's write** ran on 4 of 120 units. `scatter_nd(Assign)` promises that the last of equal indices wins, so past 32 indices every
+  batch of a tile column goes to one unit. A cache's rows are distinct, and `burn_tt::write_rows` is the same op with the caller saying so.
+- **Joins of BF16 heads and of the drafter's inputs** copied a datum at a time (`tensor::repack_many`, `bf16::repack_tiles`), whole tiles too.
+  An output tile that is one source tile is now one read and one write.
+
+| Card 0's clock, four layers | before (`1798320216`) | after (`1798321478`) |
+|---|--:|--:|
+| a cache write | 186 us | **12 us** |
+| the joins of a chunk's keys and of its values | 1,656 and 1,657 us | **95 and 102 us** |
+| the join of the drafter's inputs | 1,574 us | **634 us** |
+| a chunk of 960 | 42.92 ms | **34.47 ms** |
+| a round of 8 tokens a slot | 24.11 ms | **23.46 ms** |
+
+| 52 layers, four slots of 8,192, performance contract, medians, one run an arm | before (`1798318306`) | after (`1798323469`) |
+|---|--:|--:|
+| a chunk of 960 rows | 337.1 ms | **312.8 ms** (-7.2%) |
+| a round of 8 tokens a slot, greedy | 78.88 ms | **78.43 ms** |
+| the same, every slot sampled | 84.09 ms | 84.14 ms |
+
+## SmolLM2-1.7B: which matrices can take BFP4 or BFP2 (2026-12-26, host and card 0)
+
+`tt-quant solve` over the GPTQ bank (192 sequences of 512 tokens): each of the 96 fused matrices alone in a narrower format, the
+rest in BFP8, then mixes in order of KL divergence added per byte saved. Scored on the host in F32 against the F32 model:
+prompt set of 232 positions, and 16 held-out texts without their first position. Matrices only; the BF16 embedding is not counted.
+
+| GB | BFP8 / BFP4 / BFP2 | Prompt top-1 | Top-5 | PCC | KL | Text top-1 |
+|--:|---|--:|--:|--:|--:|--:|
+| 1.812 | 96 / 0 / 0 | 99.57% | 100% | 0.99988 | 0.0003 | 99.51% |
+| 1.690 | 84 / 12 / 0 | 99.14% | 100% | 0.99843 | 0.0073 | 97.59% |
+| **1.560** | **72 / 24 / 0** | **99.14%** | **100%** | **0.99609** | **0.0143** | **96.56%** |
+| 1.416 | 60 / 36 / 0 | 97.41% | 100% | 0.99226 | 0.0230 | 95.57% |
+| 1.202 | 36 / 60 / 0 | 96.12% | 100% | 0.98388 | 0.0394 | 94.12% |
+| 1.007 | 0 / 96 / 0 | 92.24% | 100% | 0.97492 | 0.0815 | 90.16% |
+| 0.965 | 0 / 84 / 12 | 91.81% | 99.57% | 0.95430 | 0.1556 | 86.56% |
+| 0.765 | 0 / 48 / 48 | 71.98% | 90.52% | 0.81352 | 0.8415 | 69.39% |
+| 0.604 | 0 / 0 / 96 | 15.09% | 31.90% | 0.48536 | 5.5875 | 18.45% |
+
+- **The floors** (98%, 98%, 0.994998) hold down to 24 matrices in BFP4 and fail at 36. No mix with BFP2 comes near.
+- **The 24** are 9 `gate_up`, 11 `down_proj` and 4 `o_proj`, most in layers 0 to 14; every `qkv` stays in BFP8.
+- **KL added by one matrix alone, mean of 24 layers:**
+
+  | | `qkv` | `o_proj` | `gate_up` | `down_proj` |
+  |---|--:|--:|--:|--:|
+  | BFP4 | 0.00135 | 0.00013 | 0.00082 | 0.00037 |
+  | BFP2 | 0.02426 | 0.00247 | 0.01842 | 0.00768 |
+
+  BFP2 costs 18 to 22 times what BFP4 does and saves 1.5 times the bytes.
+- **On 128 held-out texts** (32,512 positions) the 24-matrix mix has KL 0.0128 and top-1 96.36%: prose is the worst (0.031, 91.7%),
+  code 0.009 (97.2%), Rust 0.017 (95.6%), tool calls 0.006 (98.9%).
+- **On card 0**, stored and run as the performance contract does (BF16 activations into products, BF16 cache, traced), that mix has
+  top-1 99.14%, top-5 100% and PCC 0.99608 (least 0.9812) on the prompt set: `step475_quantized_checkpoint`, `1798323231`, 237 s.
+  The host's F32 score of the same file was 99.14%, 100% and 0.99609.
+- **On a token's time** the mix saves about 5%. Card 0, performance contract, 512-position cache, `traced_generation_stream_ceiling`
+  (medians of 9; `TT_GEN_CHECKPOINT` for the mix), in the order BFP8, mix, mix, BFP8 on 2026-12-27; whether card 1 was busy was not
+  recorded:
+
+  | ms | BFP8 (`1798331134`, `1798334083`) | 72 / 24 / 0 (`1798331734`, `1798332906`) | |
+  |---|--:|--:|--:|
+  | decode step after 32 tokens | 7.510, 7.499 | **7.101, 7.085** | -5.5% |
+  | decode step after 256 | 8.271, 8.249 | **7.854, 7.850** | -4.9% |
+  | prefill of 32 | 23.10, 22.17 | 22.77, 22.16 | within the runs' spread |
+  | prefill of 256 | 44.64, 43.64 | 43.85, 42.83 | within the runs' spread |
+
+  The matrices are 14% smaller, so only part of a step follows their bytes; the rest is small ops and barriers.
+
+## SmolLM2-1.7B: the smallest mix for an accuracy goal (2026-12-27, host)
+
+`tt-quant solve --min-pcc X` over the bank and costs above, scored on the host in F32 on the same 16 held-out texts (4,064
+positions). The next mix down, one step past each, misses its goal.
+
+| Goal | GB | BFP8 / BFP4 | PCC | Text top-1 | KL |
+|---|--:|---|--:|--:|--:|
+| all BFP8 | 1.812 | 96 / 0 | 0.99986 | 99.51% | 0.0003 |
+| PCC >= 0.995 | 1.569 (-13%) | 73 / 23 | 0.99522 | 96.75% | 0.0136 |
+| PCC >= 0.99 | 1.376 (-24%) | 56 / 40 | 0.99012 | 94.88% | 0.0264 |
+| PCC >= 0.98 | 1.126 (-38%) | 18 / 78 | 0.98011 | 93.55% | 0.0474 |
+
+- **The held-out texts are the stricter set:** the mix of 72 / 24 that passes the prompt set at 0.99609 has 0.99475 on them.
+- **BFP2 enters below 0.970,** the PCC with every matrix in BFP4.
+- Neither of the two lower mixes has been run on a card or timed.
+
+## SmolLM2-1.7B quantized offline to BFP4: what `refine`'s options add (2026-12-26, cards 0 and 1)
+
+Every matrix in BFP4 by `tt-quant refine --card`, calibrated on 184 of 192 sequences of 512 tokens (`--fold N` leaves out
+another 8), scored on the host in F32 against the F32 model: 64 held-out texts, 16,256 positions, each text's first
+position apart; prompt set of 232 positions. Matrices only: activations and cache are not rounded.
+
+| Options | Fold | Prompt top-1 | Prompt PCC | KL | Text top-1 | KL, first positions |
+|---|--:|--:|--:|--:|--:|--:|
+| the bank's GPTQ (each layer against the original's inputs) | all 192 | 92.24% | 0.97492 | 0.0738 | 90.37% | 0.78 |
+| in order | 0 | 93.53% | 0.97498 | 0.0737 | 90.78% | 0.90 |
+| in order | 1 | 93.97% | 0.97460 | 0.0735 | 90.34% | 0.84 |
+| `--equalize` | 0 | 94.83% | 0.97485 | 0.0800 | 91.06% | 25.38 |
+| `--equalize` | 1 | 94.40% | 0.97513 | 0.0809 | 91.12% | 25.38 |
+| `--align` | 0 | 91.38% | 0.95844 | 0.1241 | 88.37% | 0.23 |
+| `--align` | 1 | 91.38% | 0.96926 | 0.0786 | 90.74% | 0.21 |
+| `--equalize --align` | 0 | 82.76% | 0.90563 | 0.3006 | 83.29% | 12.61 |
+| `--equalize --align` | 1 | 86.21% | 0.91678 | 0.2515 | 84.11% | 7.02 |
+
+- **Plain GPTQ is kept.** `--align` helps code and mathematics on a good fold (code KL 0.051 against 0.067) and costs prose
+  and chat on both (prose 0.188 and 0.282 against 0.14).
+- **The first position** holds activations hundreds of times the others', which the last layer cancels. `--equalize` leaves an
+  error there that this cancellation magnifies: 90% of layer 23's error is at that position, and the original's weights
+  in layer 23 give the same.
+- **A few layers do not rank the options.** Mean error of a layer's output as a share of its size, fold 0, after layers 3,
+  7, 13 and 23: in order 0.0109, 0.0227, 0.0314, 0.0452; `--align` 0.0050, 0.0132, 0.0396, 0.0220.
+- **Time.** 11 minutes a run on one card in order, 19 with `--align`, of which the host's rounding is 1 and 2.
+
+## A link has four transfers under way (2026-12-26, cards 0 and 1)
+
+E1 read a transfer from GDDR, sent it and waited until the other end had written it out before it read the next, so an exchange ran at
+the sum of the three. In window mode E1's two buffers are slots, and each stage goes on for a different transfer. Performance contract,
+release, one run an arm; the exchanges F32, traced, both cards sending.
+
+| `[960, 3328]`, 12.8 MB each way | GB/s each way | run |
+|---|--:|---|
+| one transfer at a time (before) | 13.49 | `1798296079` |
+| two slots of 128 KiB, E1 waiting for the NIU to take each request | 22.09 | `1798302982` |
+| two, requests issued as the NIU takes them | 25.54 | `1798304435` |
+| two, transfers dealt over the GDDR channels | 27.66 | `1798307842` |
+| four of 64 KiB, dealt | 35.01 | `1798307846` |
+| **four, at most four requests a pass while others wait (kept)** | **33.51** | `1798312972` |
+
+| Muse Glimmer, 52 layers, four slots of 8,192 | before (`1798307386`) | after (`1798313029`) | with the stored restore lists too (`1798318306`) |
+|---|--:|--:|--:|
+| a chunk of 960 rows | 389.2 ms | **335.1 ms** | 337.1 ms |
+| a round of 8 tokens a slot, greedy | 82.29 ms | **80.93 ms** | **78.88 ms** |
+| the same, every slot sampled | 87.79 ms | 86.10 ms | 84.09 ms |
+
+- **The NIU takes a request only as fast as it moves the data** (~0.25 us for 16 KiB), so a core that polls for room is stopped for a whole
+  transfer. Requests of a tile never find it busy, and then the cap is needed: without it E1 issued all 64 KiB of the next transfer while
+  one already read waited 2 us for the queue. With it a chained exchange of 64 KiB takes 9.0 us instead of 12.2.
+- **In address order every transfer under way was one GDDR channel's.** Dealt over the channels, two slots gained 8%.
+- **Four slots double the list.** Glimmer's round needs 52,032 B, past the 48 KiB E1 held, and the host streamed it: the round took 84.9 ms
+  (`1798299399`). E1's trace ring moved below its image, so the list has 64 KiB.
+- **Small exchanges in a chain are slower**, one behind the other with nothing between: 4 KiB 3.15 -> 3.95 us, 16 KiB 4.90 -> 5.48, 32 KiB
+  6.91 -> 7.61, 64 KiB 7.72 -> 9.02; from 128 KiB up they are faster, 14.37 -> 11.76 and 23.15 -> 17.36 (`1798298598`, `1798312976`).
+- **The first gates did not notice missing waits.** Swapping the same two tensors hides a stale slot, and reading them after the replay hides
+  an early signal. Broken firmware now fails: a slot sent to before it is written out in `step290_eth_queue`, and data sent before its
+  reads landed in `silicon_tp_gather::exchanges_are_read_as_they_land` (`1798316524`). A signal before the writes are acknowledged was not
+  caught in 560 exchanges: the write arrives before the reader's request. Nothing orders the two, so the wait stays, ungated.
+- **A mesh that may be a ring costs a pair nothing.** `Mesh` holding a lane a direction in place of two fixed senders, main, ring, ring,
+  main (`1798332819`, `1798332833`, `1798332847`, `1798332861`): a chained exchange of 64 KiB 9.03 -> 9.05 us, of 256 KiB 17.26 -> 17.29,
+  12.8 MB each way 373.1 -> 371.2 us; over `silicon_bench_mesh_exchange`'s 176 medians the middle change is 0.0%.
+
+## A trace keeps the list that puts its first programs back (2026-12-26, cards 0 and 1)
+
+A trace whose programs outgrow the 245.8 KB cache of a unit ends with its last ones there, so each replay first puts back those it
+starts with. The host sent those copies, 32 bytes each, before it started the replay: 10,184 for a Glimmer drafting round of four layers
+on card 0 (10.4 MB over 59 units), ~1 ms with the card idle. The list now lies in GDDR beside the program store and a replay queues
+one `CALL` a unit. Performance contract, release, four slots of 8,192 positions, medians of 64 rounds, one run an arm:
+
+| a round of 8 tokens a slot, greedy | host's copies | stored list |
+|---|--:|--:|
+| 4 layers, half the model on card 0 | 24.985 ms (`1798290778`) | **23.120 ms** (`1798297564`) |
+| 4 layers, two cards | 26.161 ms (`1798291531`) | **24.456 ms** (`1798298756`) |
+| 52 layers, two cards | 82.198 ms (`1798303983`) | **80.344 ms** (`1798300557`) |
+
+- The saving does not grow with the layers: what is put back is one cache of programs a unit at most.
+- A chunk of 960 rows did not change (386.8 and 387.3 ms at 52 layers).
+- The measured branch also held the drafting rounds and #300, in both arms; the 52-layer runs differ from each other in the unused
+  window mode of the link too, off in that run.
+- Gate: `step354_program_segments` and `step226_paged_programs` (14 tests, card 0, `1798297652`); the first counts the replays that called the stored list.
+
+## Two servers' starts from saved traces, weights packed by the strip (2026-12-26, cards 0 and 1)
+
+`tt-serve` as served, performance contract, release, at `a34e2bed`: Qwen4-35B-A3B at 131,072 positions (one slot, a layer pipeline) and
+Muse Glimmer 1.5 at 263,040 (four slots, tensor parallel). Each model twice on a `TT_CACHE_DIR` of its own, empty at first, with
+`TT_TRACE_SNAPSHOTS=1` and `TT_PROBE_TRACE_DIGEST=1`, both cards reset before each start; each start once. Host times; other
+sessions' wrapped builds were paused.
+
+| | Qwen4, empty cache | Qwen4, saved traces | Glimmer, empty cache | Glimmer, saved traces |
+|---|--:|--:|--:|--:|
+| Ready to serve | 559 s | **45 s** | 803 s | **43 s** |
+| Load | 35.0 s | 30.0 s | 1.9 s | 1.6 s |
+| Trace build, or putting back | 511.4 s | 5.8 s | 794.8 s | 37.8 s |
+| Weight files in the page cache at the start | 5.8 of 60.2 GB | 38.8 | 23.7 of 59.6 GB | 48.6 |
+| Load average (1 minute) at the start | 8.3 | 2.3 | 1.9 | 1.4 |
+| First text, prompt of about 10,000 tokens | 6.82 s | 6.65 s | 6.23 s | 4.88 s |
+| A token after it, mean of 48 | 45.0 ms | 44.6 ms | 52.0 ms | 52.1 ms |
+
+- The same text for the same four greedy prompts in both starts of a model; Qwen4's is also what it was before the strip packing
+  (the entry below).
+- **Qwen4's load is 30-35 s, 72-95 s before** its weights were packed by the strip and both cards loaded at once. The host was
+  less busy than for the older runs, so not all of it is the change. Of the 30 s, a card's thread packs for 15 and sends for 5;
+  the stage's own thread waits for it 13-14. What the rest goes to is not split.
+- **Glimmer's load is in its second line:** it queues its weights and returns, and the snapshot waits for them, about 28 s
+  (`Wait`; 24 s of packing a card). The traces themselves take 9.9 s: 27.72 GB, 5.3 s to read and 4.6 s more onto the cards.
+- Glimmer's file is 27.72 GB, 9.7 GB on disk without its zeros, and takes 48.0 s off the cards. Qwen4's two are 11.45 GB.
+- No start of Glimmer with cached choices and no saved traces was timed.
+- Gates: `step306_packed_upload` (5, `1798264539`), `step473_eight_bit_formats` (2, `1798264545`; its first run on a card),
+  `step388_layer_pipeline`'s one-card build put back (`1798264547`), `step474_pair_snapshot` (`1798264556`).
+
+## The wait before a base address, and the instruction prefetchers: both killed (2026-12-26, card 0)
+
+Performance contract, four layers, medians, one run an arm, ms. "Glimmer" is its half model at 8,192 positions with chunks
+of 960 rows. Kill line 1%.
+
+**1. No wait for a unit to finish before its next base address.** With each GPR settled, the waits before the `WRCFG` of a
+product's, a weight stream's and a bounded attention's next base were left out (those before a reload stayed).
+
+| | as is | no unpacker wait | no packer wait | neither |
+|---|--:|--:|--:|--:|
+| Glimmer, chunk | 26.811, 26.822 | 26.911 | 26.791 | 26.876 |
+| Glimmer, step | 6.565, 6.606 | 6.547 | 6.614 | 6.585 |
+| Qwen4, prefill of 1,024 tokens | 77.434, 74.618 | | | 75.317 |
+| Qwen4, step | 7.450, 7.542 | | | 7.443 |
+
+- Qwen4's prefill is noisy: 6 of them in the first run and the last, 20 in the second.
+- Runs: Glimmer `1798269098`, `1798269160`, `1798269113`, `1798269129`, `1798269144`; Qwen4 `1798269174`, `1798272102`,
+  `1798269359`.
+- **The bits are right without the waits.** `step246`, `step397` and `step445` pass with neither (20 of 20,
+  `1798268077`), and every product of `silicon_probe_pair_cost` was exact where checked (every 7th row by every 11th
+  column). The 2026-10-26 table below calls the arm without them "wrong results": that arm was never checked.
+- **A product alone** (1,024 rows, `B` in five formats, LoFi and HiFi2, the block fixed at `[8,4,9]`, `[4,16,4]` and
+  `[2,16,8]`; twelve runs from `1798268175`): without the unpackers' wait FP32, BF16 and BFP8 `B` move by +0.8% to
+  -1.2%. BFP4 and BFP2 gain most at `[8,4,9]` with `K` of 8,192: BFP4 LoFi 1,042 -> 924 us, BFP2 LoFi 1,143 -> 886 and
+  HiFi2 1,169 -> 1,067. The two models here hold BFP8. Without the packer's wait no format moved in the same direction
+  at every block.
+
+**2. The instruction prefetchers.** `InstructionCache.md` documents their fields; a session leaves them all at 0
+(`1798271933`). They were enabled in the thread reset, each core limited to the L1 its code lies in.
+
+| | off | all, 4 lines | all, 2 | all, 7 | B | NC | T0 | T1 | T2 |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| Glimmer, chunk | 26.948, 26.882 | 27.001 | 26.933 | 27.059 | 26.976 | 26.903 | 26.876 | 26.829 | 26.807 |
+| Glimmer, step | 6.575, 6.590 | 6.630 | 6.579 | 6.651 | 6.611 | 6.554 | 6.580 | 6.585 | 6.525 |
+| Qwen4, prefill of 1,024 tokens | 74.618 | 75.925 | | | 75.407 | | | | |
+| Qwen4, step | 7.542 | 7.553 | | | 7.531 | | | | |
+
+- One core alone is at 4 lines. Runs: Glimmer `1798271954` to `1798272090`; Qwen4 `1798272102`, `1798272301`,
+  `1798272506`.
+- **A plain read entry** at 448 tiles: 167.9 cycles a tile off, 167.3 with B's on, 167.9 with all (`1798271949`,
+  `1798271951`, `1798271953`).
+- **The cache curve** (`1798271932`, the same on all five cores): code that fits in 4 KiB runs at the same speed. At 6 KiB
+  a straight line goes from 5.05 cycles a cache line to 4.43-4.68 at 1 to 7 lines ahead and stays at 5.05 at 15; a jump
+  every 32 bytes goes from 10.6 cycles to 8.0-9.9.
+- With all on, `step172`, `step231` (code replaced in the program cache) and the reduced MNIST training pass
+  (`1798271938`, `1798271948`).
+
+## Four hazards from the instruction set's documentation (2026-12-25, card 0)
+
+A thread reset no longer pulses the undocumented backend reset bit 10, a stepped GPR settles before `WRCFG` everywhere,
+and the B image and our data stay clear of L1 `0x10..0x20`.
+
+**No speed lost.** Performance contract, four layers, medians of one run an arm, main (`897a065a`) against the change:
+
+| | main | the change |
+|---|--:|--:|
+| Glimmer, half model, 8,192 positions, chunk of 960 rows | 33.214 ms | 33.145 ms |
+| Glimmer, decode step | 6.543 ms | 6.554 ms |
+| Glimmer, decode step, every slot sampled | 7.686 ms | 7.625 ms |
+| Qwen4-35B-A3B, decode step | 7.592 ms | 7.450 ms |
+
+Main `1798241462`, `1798241595`; the change `1798244787`, `1798240535`. With the flag stack emptied too, Glimmer three times:
+chunk 33.107 to 33.210 ms, step 6.550 to 6.564 ms (`1798255534`, `1798255729`, `1798255806`).
+
+**What the first version missed.** Without the pulse nothing emptied the Vector Unit's flag stack.
+
+- `glimmer_half_layers` failed twice after a gate that leaves scopes open (`1798240502`, `1798246817`): `DOMAIN` in
+  `resident row select` on tiles (11..14, 10). It was not seen on main in one run (`1798241462`).
+- **Cause, by experiment:** with 14 scopes put on tile (3, 4) alone and the emptying off, it failed the same way
+  (`1798255437`); with the emptying off and none there it passed (`1798254371`); with the emptying on and 14
+  scopes put there first it passed three times of three (the runs above).
+- **What a depth does** to a remainder of 2,048 values (`1798253750`): an integer one is right up to 12, all wrong without
+  an error at 13 and 14, refused at 15; a float one is wrong only at 15.
+- The gate is `step472_vector_unit_reset`; the rule is in
+  [silicon-operating-notes.md](silicon-operating-notes.md).
+
 ## Qwen4-35B-A3B: a server's start from saved traces (2026-12-26, cards 0 and 1)
 
 `tt-serve --model qwen4-35b-a3b --context 128k` (131,072 positions, one slot, twenty layers a card, two tokens guessed a round),
@@ -473,6 +1356,172 @@ takes 1,261 SFPU instructions a tile, not 3,879, and is within 1.132e-4 (relativ
 (`SILU_MUL_APPROX_BOUND`, derived beside its test). Half the model at 4 layers, card 0: the op 422.8 -> 330.9 us (profiles
 `1798094025`, `1798109615`), its kernels 53% of it before and 29% after, so its reads bind it now. The chunk, with the shared reads: 34.30
 (`1798093708`) -> **33.52 ms** (`1798109292`).
+
+## Muse Glimmer 1.5 guesses its tokens (2026-12-26, cards 0 and 1)
+
+Rounds of the DFlash-2 draft and the model's check in one trace ([how](../../crates/tt-models/src/glimmer/README.md#guessed-tokens)).
+Performance contract, HiFi2, release. This section starts with the merged branch (`1e04cce2`, four slots, rounds of 8, one run each);
+from "The prompt set" on, it was measured 2026-12-23 to 25 on the branch as it grew.
+
+| | a token a step | rounds of 8 |
+|---|--:|--:|
+| a pass for four users, slots of 4,800 positions | 57.07 ms (`1798266519`) | **81.42 ms** (`1798266961`) |
+| tokens a slot a pass, eight greedy replies of 256 | 1 | 3.66 |
+| a pass, 262,144 positions, every slot full | 73.90 ms (`1798234776`) | **102.65 ms** (`1798259443`) |
+| a prompt that fills them | 262,377 tokens in 164.0 s | 262,280 in 167.2 s |
+| GDDR free a card, on the fullest channel | | 0.588 GB, 0.016 GB (`1798279222`) |
+
+Tokens a round by reply: tides 2.41, story 2.32, lru 2.63, translate 3.32, trains 5.61, bug 5.93, extract 6.38, count 6.54. The reply over
+full caches quotes its prompt: 4.0 tokens a round (116 in 29).
+
+**Agreement** (`step398_glimmer::four_sequences`, `1798257286`, 116 positions): checked eight at a time top-1 99.14%, top-5 100%, PCC mean
+0.999797, least 0.997757; a token a step 99.14%, 100%, 0.999774, 0.995729.
+
+**Its server, 30 minutes** (`1798260562`: six clients on four slots of 263,033 positions, prompts to 87,283 tokens, greedy and sampled):
+318 requests, no failure, 3.91 million prompt tokens of which 1.79 not read again, 28,833 written. A reply's token every 51 ms (median over
+replies of more than 20 tokens, prompts being read beside them; p90 75), against 116 (150) in the ten minutes without rounds (`1798252409`).
+The first token after 1.2 s for a prompt with under 960 tokens to read (median; most 32.3), 44 s to 8,000, 77 s over that.
+
+**Stress** (`stress_glimmer::both_halves_on_two_cards`, `1798256355`, four layers, 10 minutes): 9,096 chunks and 3,032 rounds, each the tokens it
+gave the first time. **Forced calls** (`silicon_serve::glimmer_makes_the_calls_it_is_asked_for`, `1798258214`): right, and 196 tokens chosen
+again from passes of up to 8 as they were first, 10.9 ms each.
+
+**Saved traces** hold rounds too: on dummy cards, four layers and four slots of 9,600 positions build in 38.5 s and are put back in 1.1 s.
+
+GDDR is counted with the rings each slot's prompt leaves behind, 384 MB a card. Without saved traces a build leaves those on the host, and
+right after one 0.971 and 0.064 GB are free (`1798259443`). The first commit then puts them on the cards: 7.1 s, once
+(`1798282946`). Four commits of a full prompt took 9.9 s together (2.47 s each on average): those 7 s, the copy of the prompt to the host's
+memory, made at its end, and the copies to the slots.
+
+**The same replies both ways** (`1798266519` a token a step, `1798266961` in rounds, one build): four of eight are the same for all 256 tokens.
+The other four part at tokens 29 to 179, each to the step's second choice, which was 0.025 to 0.061 of a logit behind. The steps
+themselves part from those of 2026-12-24 in three replies, at gaps of 0.029 to 0.063.
+
+**The prompt set, on a host** (`tt_models::prompt_sets::muse_glimmer_1_5`: four chat prompts at `reasoning_effort="low"`,
+greedy continuations of 20, 32, 32 and 32 tokens; F32, burn-flex, 2026-12-23). The target's own greedy choice equals the
+continuation at all 116 tokens.
+
+| block (drafts + 1) | tokens a round, whole blocks only | rounds | tokens a pass to the transcripts' ends (112 tokens) | sampled at the served defaults, estimate |
+|--:|--:|--:|--:|--:|
+| 4 | 3.34 | 32 | 3.20 (35 passes) | 3.19 |
+| 8 | 4.33 | 24 | 4.00 (28) | 4.47 |
+| 12 | 4.28 | 18 | 4.48 (25) | 4.52 |
+| 16 | **5.08** | 12 | **4.48** (25) | 5.67 |
+
+| tokens a pass to the end, block | 4 | 8 | 12 | 16 |
+|---|--:|--:|--:|--:|
+| What is the capital of France? | 3.17 | 3.80 | 3.80 | 3.17 |
+| Write a Python function that returns the n-th Fibonacci number. | 3.10 | 3.44 | 4.43 | 4.43 |
+| What is 17 multiplied by 24? Show your steps. | 3.44 | 5.17 | 6.20 | 7.75 |
+| Explain what a hash table is to a beginner. | 3.10 | 3.88 | 3.88 | 3.88 |
+
+Accepted drafts in the 12 whole rounds of block 16: 0, 1, 1, 2, 2, 2, 4, 4, 4, 4, 10, 15.
+
+The control: the features entering the layers instead of leaving them give 4.31 tokens a pass at block 16, not 4.48; the head's logits
+scaled and capped give 3.29.
+
+**Acceptance on the cards' own replies** (`glimmer-acceptance` over 256-token transcripts written by the served model, F32 host draft
+and target, greedy; tokens a round, the free one included):
+
+| transcript | block 8 | block 16 | | transcript | block 8 |
+|---|--:|--:|---|---|--:|
+| tides (prose) | 2.39 | 2.59 | | count | 6.38 |
+| story (prose) | 2.31 | 2.36 | | trains (word problem) | 5.58 |
+| lru (code) | 2.74 | 3.10 | | extract (JSON) | 5.12 |
+| bug (code repair) | 6.38 | | | translate | 3.36 |
+
+Eight prompts, half of them easy to predict: read the prose rows for ordinary chat. Drawn as served (temperature 1, top-p 0.95,
+top-k 64), four of them at block 8: tides 2.55, story 2.19, lru 2.80, bug 4.42. The rest of block 16 was not run on the host.
+
+**The whole model on two cards** (greedy, four slots of 4,800 positions, performance contract; a plain step is 54.14 ms,
+`1798073538`). A round of 8 takes **83.6 ms** (`1798098992`, again `1798101776`), of 16 126.3 (`1798099839`):
+
+| transcript | tokens a round of 8 | against steps | tokens a round of 16 | against steps |
+|---|--:|--:|--:|--:|
+| tides (prose) | 2.32 | 1.50x | 2.46 | 1.05x |
+| story (prose) | 2.30 | 1.49x | 2.36 | 1.01x |
+| lru (code) | 2.60 | 1.68x | 3.00 | 1.29x |
+| translate | 3.36 | 2.18x | 3.87 | 1.66x |
+| trains (word problem) | 5.63 | 3.65x | 6.87 | 2.95x |
+| bug (code repair) | 5.93 | 3.84x | 8.23 | 3.53x |
+| count | 6.38 | 4.13x | 8.19 | 3.51x |
+| extract (JSON) | 6.38 | 4.13x | 9.07 | 3.89x |
+| all, tokens over rounds | 3.62 | **2.35x** | 4.18 | 1.79x |
+
+A block of 8 wins on every one. Replies drawn as served, and long contexts, are not timed on two cards yet.
+
+**The replies are not token for token those of plain steps.** The same build wrote all eight both ways (`1798100999`,
+`1798101776`): six are the same for their 256 tokens; tides parts at its token 54 and story at 29, where the step's two likeliest
+tokens lie 0.079 and 0.007 apart in logits. Up to there 1,613 tokens can be compared, 14 of them with a runner-up within 0.079,
+and 1,611 agree. A pass of eight rows and one of one row round differently (other splits of the products), which ADR 0008 allows;
+a pass of eight is as near the base model: over the prompt set's 116 positions top-1 and top-5 100%, PCC 0.999822 mean and 0.998894
+least, a token a step 100%, 100%, 0.999819, 0.998817 (`step398_glimmer::four_sequences_on_two_cards_agree_with_transformers`,
+`1798110088`).
+
+**Cost** (card 0, one card's half, 4 layers, four slots, 8,192 positions, performance contract):
+
+| | first (`1798081532`) | now (`1798090147`) |
+|---|--:|--:|
+| a round of 8 | 33.83 ms | **25.13 ms** |
+| of 8, every slot sampled | 38.03 | 29.80 |
+| a round of 16 | 81.53 | **35.08** |
+| of 16, every slot sampled | 87.94 | 42.16 |
+| a chunk of 960 that also feeds the draft | 45.67 | 46.38 |
+
+Beside them a plain step is 6.49 ms, a check of 8 rows alone 8.54, of 16 43.96 with a composed argmax since replaced (`1798082603`),
+and a chunk without the draft 34.11. What changed: the draft's attention is `burn_tt::attention_bounded` (its scores' scale moved into
+the query norm's gains); the likeliest tokens come with their values (`burn_tt::top_k_pairs`), not gathered from a restacked table;
+a ring's rows are written a batch an op; the native argmax takes any number of rows; the tables are uploaded as a round reads them, so
+both captures keep their L1 plan (refused before: `xtask plan --filter glimmer_half_layers` with `TT_GEN_ROUNDS` shows it with no card).
+
+Where a round of 8 goes at 4 layers (profile `1798090705`, 24.1 ms): masks and indices 1.3 ms, the draft's five layers 10.8, its head,
+pick and walk 3.2, the check 5.1, the commit to the rings 1.8, the head and argmax 2.0.
+
+**Full caches, before attention read each key once for a few rows**
+
+- At 262,144 positions, three slots, rounds of 8 (`1798157350`, performance contract, one run): builds with 2.07 GB a card
+  free (0.234 GB on the fullest channel) once traces share their scratch and a chunk's weights stream; a prompt of 262,633
+  tokens is read in 186.1 s, copied to a slot in 1.95 s, and the three facts asked for are recalled. Before: refused for
+  GDDR with four slots (`1798106066`) and three (`1798110901`), then built with 0.116 GB and refused the copy (`1798125163`).
+- **A round over full caches was dear**: 157.1 ms with three slots, against 73.7 ms for a plain step with four (83.6 against
+  54.1 at 8,192 positions). The reply, which quotes the prompt, took 3.84 tokens a round (119 in 31): 40.9 ms a token.
+  Break-even is 2.13 tokens a round and prose gets 2.3, so by these numbers prose gains about 8% there. A plain step with
+  three slots, and prose itself, were not timed at this length. Where the 73 ms over the short round goes, by a profile of
+  half the model (four layers, one of them global, three slots, card 0, performance contract, run `1798163807`):
+  - **The attention**, 5.32 ms a global layer, ~69 ms over 13. 1,096 MB in 518,456 reads of one tile, 469 MB of it
+    different: a slot's 128 query rows and their keys are five tile rows, each a chain of its own over the same keys, so
+    the five units that want a piece of the keys read it twice between them (they share in fours) and its bias five times.
+    One chain a slot would read each key once.
+  - **The bias of a global layer**, ~8.2 ms once a round: a row a key and 32 columns a slot of positions, repeated,
+    compared and cast. The repeat alone was 1,060,352 reads of 64 B. A plain step makes the same with a column a slot.
+    Now one table of row numbers (a column a sequence, and a tile's columns a sequence for a model that drafts: 0.1 GB a
+    card at this length) less the positions, clamped and scaled: the round 37.15 -> 31.50 ms and a plain step
+    10.13 -> 8.13 ms, on the same half model (`1798168788`, `1798168820` against `1798163064`, `1798163436`). A first try
+    that made a sequence's columns apart and joined them made the round slower (39.09 ms, `1798166815`). By the profile
+    `1798168901` the bias still takes ~2.5 ms. A row that is the left operand is expanded first (0.3 ms of those), so
+    the table is on the left since; that was not timed.
+
+## Muse Glimmer 1.5: a full prompt is handed to its slot in 0.1 s (2026-12-26, cards 0 and 1)
+
+What nobody gets a token in, between the last chunk of a prompt and the next pass. Four slots of 263,033 positions, rounds of 8, performance
+contract, no saved traces, one run each; four commits, a slot each, after one prompt that fills them.
+
+| | before (`1798259443`) | after (`1798286216`) |
+|---|--:|--:|
+| four commits | 9,874 ms | **248 ms** (87.8, 57.0, 51.9, 51.0) |
+| the prompt | 262,280 tokens in 167.2 s | 261,970 in 167.4 s |
+| a round, every slot full | 102.65 ms | 102.84 ms |
+| GDDR free a card once a request has been served, on the fullest channel | 0.588 GB, 0.016 GB (`1798279222`) | 0.589, 0.016 |
+
+- **7.1 s of it, once a build** (`1798282946`, by stage): the rings each slot's prompt leaves behind are made as zeros, which stay on the host
+  until something reads them. The first commit put 384 MB on each card, 3.5 s a card one after the other. The build does it now. A build kept as
+  saved traces already had them (`1798279222`, `1798281106`: the first commit 134 and 84 ms).
+- **The copy to the host's memory** is made a chunk at a time as the prompt is read (`PrefixStore::begin`), not all at its end. The chunks take
+  no longer for it.
+- **The copy to a slot** is one op a card for the caches and one for the rings, not one for each tensor (202 a card): 51 to 61 ms
+  until both are queued. That is the host laying them out: dummy cards, which move nothing, take 55 (plan `1798285049`).
+
+The server of `1798260562`, built without saved traces, shows the first at its first request: 239 ms a token over 33, 24 in the next.
 
 ## Muse Glimmer 1.5: a short prompt goes ahead of the rest of a long one (2026-12-26, cards 0 and 1)
 
@@ -774,7 +1823,7 @@ Before: `1798124581` (the kernel of main `4754d1c7`). After: `1798126777`. Three
 on four of the eight channels, starting where the last allocation ended. The first baseline read 49.11 ms at 263,040 keys (`1798081462`) and
 three later runs 40.65, only because one more length was timed before it. The slope itself (four copies in a trace less one) is sound: 1, 2, 4 and 6 copies
 replay in 40.9, 81.6, 163 and 244 ms (`1798104688`). The bench now times an op at three starts and requires the same bits at each
-([silicon-operating-notes.md](silicon-operating-notes.md#a-tensor-of-few-columns-lies-on-few-channels-and-which-moves-its-readers-2026-12-24-card-0)).
+([silicon-operating-notes.md](silicon-operating-notes.md#a-tensor-of-few-columns-lies-on-few-channels)).
 
 **Not explained:** over a series of replays at 263,040 keys the new kernel slows by 1-3% (four copies: 109.8 to 111.8 ms over 12, `1798109988`);
 the old one does not.
@@ -1321,6 +2370,78 @@ As first built, rounds lost to steps here. Two causes, from four layers profiled
   twice a round. With the op above gone they fit together: 23 and none.
 
 A round is still 9.8 ms longer than at 4,096 positions (94.6). Free with the traces built: 7.9 GB on card 0, 5.6 on card 1.
+
+## What bounds a streamed product: its sender and its chunks, not its base rewrites (2026-12-26, card 0)
+
+**Contract:** BF16 `A`, BFP8 `B` by column, HiFi2, F32 result. Release, safe images, traced (`trace_slope_us`, medians of 7), 120 units,
+run `1798315139`, one process, every arm there and back (within 1.6%, `down` as built 2.0%). `silicon_probe_weight_stream::what_bounds_a_stream`:
+the stream with parts left out, every credit kept (`weight_stream::Probe`; the products are then wrong, only the time counts). As built the
+product was the blocked one's bit for bit.
+
+`gate|up`, `[960, 6656] @ [6656, 19968]`, 26 `K` tiles a chunk, `K` over 2 units, 4 groups:
+
+| left out | us | TFLOPS |
+|---|--:|--:|
+| nothing | 1,376 | 185 |
+| the kernel's base rewrites (each `B` tile's; each further row's too; all but a chunk's first) | 1,379 / 1,380 / 1,373 | 185 / 185 / 186 |
+| the sender's multicasts of the data | 1,275 | 200 |
+| the sender's GDDR reads | 1,210 | 211 |
+| both, every other chunk | 1,226 | 208 |
+| both | 1,204 | 212 |
+| both and the rewrites | 1,190 | 214 |
+
+`down`, `[960, 9984] @ [9984, 6656]`, `K` over 4 units, 2 groups: 832 us as built, 682 with both and the rewrites left out (153 -> 187 TFLOPS).
+
+| `K` tiles a chunk | chunks a unit | as built | sender and rewrites free |
+|--:|--:|--:|--:|
+| 13 | 320 | 1,891 us | 1,400 |
+| 18 | 240 | 1,639 | 1,303 |
+| 26 | 160 | 1,376 | 1,190 |
+
+- **The base rewrites cost nothing here** (H23's 20-24% was the blocked kernel's at a deep `K` with its gathers skipped). They fit in the time
+  the Matrix Unit takes for a tile.
+- **The sender is the first bound: at most 13.5% of `gate|up`, 18% of `down`.** Its reads are more of it than its multicasts. Halving its cost gets most of it.
+- **A chunk boundary is the second.** With the sender free the time is a line in the chunks, within 6 us: 983 us + **1.31 us (~1,770 cycles) a
+  chunk**, so 210 us of 1,190 at 26 `K` tiles. The line without boundaries is 260 TFLOPS (extrapolated, not measured); the
+  `MVMUL`s alone take 789 us (323).
+- **What a model could gain from a free sender:** about 6% of a Glimmer chunk (its products are 2.85 of ~7.1 ms a layer), derived.
+
+### A chunk boundary taken apart (2026-12-27, card 0)
+
+The same contract and method after [the sender stopped waiting for its own results](#a-weight-streams-sender-does-not-wait-for-its-own-results-2026-12-27-cards-0-and-1),
+run `1798362170`, medians of 7, there and back; the arms below agree within 1% there and back unless said. New arms: **alone**, every unit
+with its own `B`, unread, so that no unit waits for another's chunks; **cut**, each chunk's kernel in two over the same slot, a boundary without
+a sender's part; **empty**, a batch that does nothing after each chunk's; **setup once**, the unpack and math roles' setup at a subblock's first
+kernel only. The last three keep the product's bits, checked on the card with the sender as built (cut, setup once) and on ttsim (all three).
+
+`gate|up`, 26 `K` tiles, 160 chunks from the first unit's start to the last's end (39 subblocks and the partner's one):
+
+| us | as built | sender free | alone |
+|---|--:|--:|--:|
+| nothing added | 1,284 | 1,195 | 1,177 |
+| cut | 1,626 | 1,407 | 1,380 |
+| empty | | 1,390 | 1,326 |
+| two empty | | 1,615 | |
+| setup once | 1,263 | 1,173 | 1,152 |
+| cut, setup once | | 1,354 | 1,327 |
+
+| A boundary, alone | us | cycles at 1.35 GHz | from |
+|---|--:|--:|---|
+| all of it | 1.27 | 1,710 | cut |
+| the batch's handoff: launch, credits, the three roles' meeting | 0.93 | 1,260 | empty |
+| the roles' setup | 0.18-0.20 | 240-270 | cut with and without it; setup once |
+| the rest: the pipeline's drain and refill | 0.14-0.16 | 190-220 | what is left |
+
+- **Three quarters of a boundary is the handoff**, which does no arithmetic and which every streamed op pays a batch. Which of its steps take the time is
+  not measured.
+- Cutting the chunks for real gives nearly the same: 13 against 26 `K` tiles is 1.20 us a chunk alone.
+- **Waiting for the other units is small**: 0.11 us a chunk (sender free against alone). The sender's own part is still 0.56 us a chunk, 7% of the product.
+- **As built the product keeps most of what the kernels save** (setup once: 21 us of the 24 alone, though its two runs are 1% apart), so a
+  cheaper handoff should show. All of it is at most 150 us, 12% of `gate|up`; derived.
+- **`down`** (`K` over 4 units, 87 chunks): 734 us as built, 679 with the sender free, 653 alone. A cut costs 1.50 us alone, an empty batch 1.69 (its two runs
+  1.8% apart): more than the whole boundary, since a batch between chunks also delays the partial handed to the next unit. So the parts do not add up there.
+  Setup once gains nothing as built.
+- 18 `K` tiles with the sender free: 1,267 and 1,310 us, 3.3% apart, not used. 35 `K` tiles do not fit the L1 arena.
 
 ## Weight streaming: a chunk's products over resident strips of `A`, kept (2026-12-24, card 0)
 

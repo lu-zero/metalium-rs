@@ -377,24 +377,20 @@ type Ops = Vec<(
     Vec<(usize, std::ops::Range<usize>)>,
 )>;
 
-/// Capture [`forward_wide_first`] with the idle units' lists moved before their anchor's arrival
-/// (`early`), the busy units' lists off, replay it over `inputs`, and return the replays' results
+/// Capture [`forward_wide_first`] with the busy units' lists off, replay it over `inputs`, and return the replays' results
 /// (the capture's own run first) and each op's ranges and lists read ahead.
 fn captured_idle<T: tt_device::Transport>(
     s: &mut Session<T>,
     w: &[DramTensor; 3],
     x: &DramTensor,
-    early: bool,
     inputs: &[u64],
 ) -> (Vec<Vec<f32>>, Ops) {
     s.write(x, &values(inputs[0], K)).unwrap();
     s.set_busy_prefetch(false);
-    s.set_idle_ahead_early(early);
     s.begin_trace().unwrap();
     let y = forward_wide_first(s, w, x);
     let id = s.end_trace().unwrap();
     s.set_busy_prefetch(true);
-    s.set_idle_ahead_early(false);
     let mut runs = vec![s.download(&y).unwrap()];
     for &seed in &inputs[1..] {
         s.write(x, &values(seed, K)).unwrap();
@@ -413,17 +409,13 @@ fn captured_idle<T: tt_device::Transport>(
     (runs, ops)
 }
 
-/// The same for idle units (off: `docs/learnings/failed-approaches.md`): a unit idle since its own anchor
-/// product reads the next product's `B` with a pumped list (`record::GATHER_PREFETCH`, the job's
-/// gather ending with `WAIT_PREFETCH`), which `Session::set_idle_ahead_early` moves to just before
-/// the unit's arrival at the anchor's barrier, so it reads in the anchor's tail without holding
-/// the barrier. The claims: the same bits, fresh and replayed, with the lists before and after the
-/// arrival; with them before, each idle unit's list lies inside the first product's range there
-/// (the anchor holds it), and the ops hold exactly the lists' entries more. The negative control is
-/// the same capture with the move off: no list lies inside the first product's range, and none
-/// is held by an op, so the claims are not met by the layout alone.
+/// The same for idle units: a unit idle since its own anchor product reads the next product's `B`
+/// with a pumped list (`record::GATHER_PREFETCH`, the job's gather ending with `WAIT_PREFETCH`). The
+/// claims: the same bits, fresh and replayed; and each list stays after the unit's arrival at its
+/// anchor's barrier, held by the product it reads for (moved before the arrival it was slower:
+/// `docs/learnings/failed-approaches.md`).
 #[test]
-fn an_idle_units_list_reads_its_b_before_its_anchors_barrier() {
+fn an_idle_units_list_reads_its_b_after_its_anchors_barrier() {
     with_session(|s| {
         s.set_weight_prefetch(true);
         let w = [(1, K), (2, K), (3, 256)]
@@ -432,63 +424,29 @@ fn an_idle_units_list_reads_its_b_before_its_anchors_barrier() {
         let warm = forward_wide_first(s, &w, &x);
         s.free(warm).unwrap();
         let inputs = [10, 20, 21];
-        let (after, after_ops) = captured_idle(s, &w, &x, false, &inputs);
-        let (early, early_ops) = captured_idle(s, &w, &x, true, &inputs);
+        let (runs, ops) = captured_idle(s, &w, &x, &inputs);
         for (i, &seed) in inputs.iter().enumerate() {
             s.write(&x, &values(seed, K)).unwrap();
             let y = forward_wide_first(s, &w, &x);
             let want = s.download(&y).unwrap();
             s.free(y).unwrap();
-            assert_bits(&format!("after the arrival, run {i}"), &after[i], &want);
-            assert_bits(&format!("before the arrival, run {i}"), &early[i], &want);
+            assert_bits(&format!("run {i}"), &runs[i], &want);
         }
-        assert_eq!(after_ops.len(), early_ops.len(), "the same ops");
-        // Each idle unit's list: (the op it reads for, unit, entries).
-        let idle_lists = |ops: &Ops| -> Vec<(usize, usize, std::ops::Range<usize>)> {
-            ops.iter()
-                .enumerate()
-                .flat_map(|(k, (_, ahead))| {
-                    ahead
-                        .iter()
-                        .filter(|(u, _)| *u >= 4)
-                        .map(move |(u, r)| (k, *u, r.clone()))
-                })
-                .collect()
-        };
-        let (la, le) = (idle_lists(&after_ops), idle_lists(&early_ops));
-        println!("idle units' lists: after the arrival {la:?}, before it {le:?}");
-        assert!(!le.is_empty(), "the idle units read a product's B ahead");
-        let shape = |l: &[(usize, usize, std::ops::Range<usize>)]| -> Vec<(usize, usize, usize)> {
-            l.iter().map(|(k, u, r)| (*k, *u, r.len())).collect()
-        };
-        assert_eq!(shape(&la), shape(&le), "the same lists");
-        let held = |ops: &Ops, u: usize| -> usize { ops.iter().map(|(r, _)| r[u].len()).sum() };
-        for ((k, u, ra), (_, _, re)) in la.iter().zip(&le) {
-            // The op whose range holds a list on its unit.
-            let holder = |ops: &Ops, r: &std::ops::Range<usize>| {
-                ops.iter()
-                    .position(|(e, _)| e[*u].start <= r.start && r.end <= e[*u].end)
-            };
-            // The control: left after the arrival, the list is the product's it reads for,
-            // behind the wait for its anchor.
-            assert_eq!(
-                holder(&after_ops, ra),
-                Some(*k),
-                "unit {u}: with the move off, the product it reads for holds the list {ra:?}"
-            );
-            // Moved, an earlier op holds it -- its anchor -- and it ends at that op's arrival.
-            let j = holder(&early_ops, re);
-            assert!(
-                j.is_some_and(|j| j < *k && re.end + 1 == early_ops[j].0[*u].end),
-                "unit {u}: the list {re:?} is not just before an earlier op's arrival (held by {j:?})"
-            );
-            // The ops hold the same entries either way: the list moved from one op to the other.
-            assert_eq!(
-                held(&after_ops, *u),
-                held(&early_ops, *u),
-                "unit {u}: the same entries"
-            );
+        let mut lists = 0;
+        for (k, (_, ahead)) in ops.iter().enumerate() {
+            for (u, r) in ahead.iter().filter(|(u, _)| *u >= 4) {
+                let holder = ops
+                    .iter()
+                    .position(|(e, _)| e[*u].start <= r.start && r.end <= e[*u].end);
+                assert_eq!(
+                    holder,
+                    Some(k),
+                    "unit {u}: the product it reads for holds the list {r:?}"
+                );
+                lists += 1;
+            }
         }
+        assert!(lists > 0, "the idle units read a product's B ahead");
         s.set_spread(Spread::All);
         for t in w.into_iter().chain([x]) {
             s.free(t).unwrap();

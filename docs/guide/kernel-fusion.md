@@ -84,8 +84,8 @@ for timing only. Gate: `step284_probe_free`.
 1. Dump the stream with `BURN_FUSION_LOG=full`: match what arrives, not what the model source says.
 2. If the ops are element-wise, the `DagFuser` probably takes them already. To add a kind, make it `linkable`
    (`crates/tt-kernels/src/sfpu/chain.rs`): one F32 pass that writes only `OUT_ROW` and the spill rows.
-3. For a linear pattern, add a `Pattern` and `ChainKind` in `chain.rs`, its execution in `execute_chain`, any
-   precondition in `chain_runs`, and the fuser in `fusers()`.
+3. For a linear pattern, add a `Pattern` and `ChainKind` in `chain/patterns.rs`, its execution in `execute_chain`, any
+   precondition in `chain_runs` (both in `execute.rs`), and the fuser in `fusers()`.
 4. Add a gate that compares `Tt` with the unfused ops and an independent oracle, asserts the counter moved, and has
    a near miss that must not fuse. Then follow [adding an op](adding-an-op.md).
 
@@ -96,7 +96,7 @@ ops fast too, since anything can break a match.
 
 Some shapes cannot be recovered from the stream: a `Reshape` starts a block of its own, and an op no fuser takes can
 split one. For these burn-tt has explicit ops, called by the model: `rms_norm_as`, `silu_mul_as`, `matmul_as`,
-`rope_as`, `sum_norm_add`, the attention ops, the grouped and routed products, `moe_grouped_fused`, `hyper_read_mix`,
+`matmul_stored`, `rope_as`, `sum_norm_add`, `grouped_filter`, the attention ops, the grouped and routed products, `moe_grouped_fused`, `hyper_read_mix`,
 `hyper_write_norm` and others (`crates/burn-tt/src/lib.rs` re-exports them).
 
 Each has a form for `Tt`, registered in the stream by `fusion::custom::register`. **A model runs on `Tt` only if every

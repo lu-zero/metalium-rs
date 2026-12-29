@@ -249,6 +249,7 @@ fn b_runs(
 pub(crate) fn result_elem(out: matmul::Out) -> Elem {
     match out {
         matmul::Out::Bf16 | matmul::Out::Bf16Unrounded => Elem::BF16,
+        matmul::Out::Bfp8 => Elem::BFP8,
         matmul::Out::Fp32 | matmul::Out::Bf16AsFp32 => Elem::F32,
     }
 }
@@ -933,7 +934,7 @@ impl Plan {
             let mut job = one.pop().expect("a job a block");
             // Pumped (`GATHER_PREFETCH`, the job's first gather waiting for them): B issues them in
             // its wait loops, so the list may run before the unit's arrival at its anchor's
-            // barrier without holding it (`Session::set_idle_ahead_early`). In line, it held the
+            // barrier without holding it. In line, it held the
             // barrier: 0.6 ms a 1.7B step slower (F4a.2).
             let b_reads = super::ahead::take_reads_pumped(&mut job, ahead);
             assert!(!b_reads.is_empty(), "a block's gather record");

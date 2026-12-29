@@ -88,6 +88,11 @@ until a reset ([a multicast that never ends](#a-multicast-that-never-ends)).
 - **After killing a run, reset the cards it opened.** A two-card run killed during a trace build left card 0 refusing
   every host DMA upload in later processes (`descriptor 1 did not finish (last finished: 0)`), and bring-up did not
   clear it. Prefer `--timeout-secs`; on a timeout xtask kills the test's whole process group and waits for it to go.
+- **A hard-killed server's cards may serve the next one, or not.** Muse Glimmer on two cards, `kill -9` under load
+  (2026-12-27): without a reset two restarts of three worked, and the third's first upload never finished
+  (`descriptor 1 did not finish`, tile (1, 2)). With `tt-smi -r` of both cards after each kill nine of nine worked, one of
+  them killed while it loaded: 43 s for the reset, 36 to 61 s to load, the same greedy replies. What the kill leaves
+  behind was not found. The service unit and `tt-serve-switch --reset` do this ([tt-serve](../../crates/tt-serve/README.md)).
 - **A process must stop its cards before it exits.** `tt-serve` once ended without waiting for the thread that owned
   them; the next seven jobs on card 0 timed out reading host memory until both cards were reset. The exit is the
   likely cause, not proven: a card may still have been reading its pinned memory. The server now joins that thread.
@@ -184,6 +189,10 @@ mover, queue, stream, role and barrier words (`DataMover::dump_stall`), then eve
   compute.
 - Tensix, baby cores and NoC all run at 1.35 GHz. The tile timestamper counts the same clock.
 
+- **The ARC firmware writes L1 `0x10` of every Tensix tile at any time** (bundle 19.3.0 on; `TensixTile/L1.md`): a
+  counter of its throttle changes, odd while kernels should slow down. `l1::ARC_COUNTER` keeps `0x10..0x20` free: RISCV
+  B's image starts with a jump over it, and its link fails if code lies there.
+
 ## Reset, and what outlives a program
 
 Nothing is fresh on silicon. L1, GDDR, `Dst`, the `Config` banks and per-thread state all survive a program, and L1
@@ -197,7 +206,26 @@ and GDDR survive the process.
 | `Config`, GPRs, RWCs, ADC counters | programs | Establish all of it. An ADC copy that left unpacker 0's `Y` counter on its last row made a later CNN learn differently; a widening that set only `X` read the wrong face after any product. |
 | Unpack modes such as `Haloize_mode` | programs | Configurations write the whole word, with the mode clear. |
 | `SFPLOADMACRO` configuration | programs | Restore it with `MacroConfig::teardown`. |
-| `cfg0` (CSR `0x7c0`) | perhaps a core reset | Images set the bits they need unconditionally. |
+| `cfg0` (CSR `0x7c0`) | programs; not a core reset, which gives the CSRs their reset values (`SoftReset.md`) | Images set the bits they need unconditionally. |
+| The Vector Unit's lane flags and flag stack, `LaneConfig`, constants, macros | programs, processes, the backend pulse | `datapath::vector_unit_reset`, run by every `session::reset_thread_state`. |
+
+- **Bit 10 of `SOFT_RESET_0` is never set, only cleared.** `SoftReset.md` makes setting it undefined on
+  Blackhole: asserted as a Matrix Unit instruction starts, it can leave that instruction's thread waiting for good, and a
+  pulse can leave the Matrix Unit dropping its writes to some columns of `Dst` until the next chip reset. It was the
+  only bit that reset the Matrix and Vector Units, so:
+  - the pulse is `tensix::BACKEND_PULSE_MASK`, every other backend bit. It still takes the `Src` banks back and zeroes
+    their data (bits 15, 16 and 19 to 22);
+  - `session::reset_thread_state` sets what bit 10 gave (`step472_vector_unit_reset`): the Vector Unit's registers and
+    flag stack (`datapath::vector_unit_reset`), and its PRNG and the Matrix Unit's from seed 0. The pulse left every
+    lane's PRNG at 0; the seed gives each lane its own state. `LReg[16]`, which only macros read, keeps its value.
+- **The Vector Unit's flag stack outlives a program cut short, and must be emptied.** Its depth is a four-bit count that
+  no instruction reads. Scopes left open add up over sessions; once a push brings the count to 16 the stack reads as
+  empty, and the pop then enables every lane, not those saved.
+  - An integer remainder, four scopes deep, is right with up to 12 left. With 13 or 14 **every result is wrong and
+    nothing says so**; with 15 its domain check refuses it. A float remainder is wrong, silently, with 15 (`1798253750`).
+  - The fault shows elsewhere: 14 left on tile (3, 4) stopped a Glimmer chunk on tile (11, 10), whose mover read the
+    ring rows (3, 4) had computed (`1798255437`).
+  - `datapath::empty_flag_stack` pops until each lane finds the stack empty, in every `session::reset_thread_state`.
 
 - **The backend soft-reset pulse does not free every thread.**
   - A thread blocked in `SEMWAIT` survives it. `session::reset_thread_state` releases every semaphore first (row 65).
@@ -287,14 +315,20 @@ requests, each with a reservation of its own. Half of the model on that card, ch
 | old | `1798207239`, 12 chunks then 4 rounds | hung after 3,048 chunks |
 | old | `1798218646`, a chunk and a round in turn | hung after 2,652 chunks |
 | linked | `1798221792`, the same | no hang in 38,700 chunks, every token the same; the test's one-hour limit ended it |
+| linked | `1798231629`, `stress_glimmer`, chunks and decode steps | no hang in 16,645 replays |
 
 - Both times the weight sender on (6, 11) had one request `STARTED` and never `SENT`, the next waiting in its command
   registers. No other unit's multicast passes its rectangle in that op, and the second run already kept barriers between
   ops whose multicasts meet, so the holder was the sender's own previous request.
 - **The mover** (`multicast_l1`) links an entry's requests (`NOC_CMD_VC_LINKED`: one reservation for all) and waits for their
-  acknowledgements before the next entry. A barrier's release waits between its rectangles. **Between ops**, `barriers.rs`
+  acknowledgements before the next entry. A barrier's release waits between its rectangles. **Between ops**, `barriers/access.rs`
   keeps a barrier where two units' trees share a router (`noc::multicast::Tree`).
 - **Within one op nothing orders different units' multicasts.** The rule covers them too, but they did not hang here.
+  The one default op whose units multicast at once is the stream's sum and norms (`sandwich::linked`, Muse Glimmer's),
+  counted with `Tree` on 120 units: a chunk of 960 rows has eight groups of 15 units, a hub a row and norm, and 1,742 of
+  its 1,770 pairs of hubs meet. A step of one tile row has one group whose two hubs follow each other through the op's
+  own credits. Groups that are whole rectangles of units, each with one hub at its highest row and column, never meet
+  (open in the [roadmap](../plans/roadmap.md#firmware-and-hardware)).
 - **A storm of multicasts does not reproduce it.** The old mover passed all of these on card 0: the streamed products
   alone, 436,816 replays (`1798212794`); six senders of seven-request chunks, 189 M each quiet (`1798214654`), 52 M
   among other writes (`1798214050`); twelve senders whose trees cross, 41 M small (`1798212131`) and 19.5 M of 16 KiB
@@ -306,7 +340,8 @@ requests, each with a reservation of its own. Half of the model on that card, ch
 ## GDDR
 
 - Eight channels, three endpoints each, 16 GT/s: 512 GB/s. `dram::CHANNEL_BYTES` stops 16 MiB short of 4 GiB because
-  the simulator does and an unanswered access hangs a card (row 63).
+  the NoC cannot reach the rest: an address there goes to the tile's own registers (hardware bug BH-35, NoC `README.md`;
+  the simulator stops there too, row 63). Never write there.
 - **Read alignment is mod 64, for any length.** Tile slots are multiples of 64, so a partial read at the same offset
   in a GDDR slot and an L1 slot is always legal (`step190_thin_matmul`). Writes from L1 need mod 16.
 - **BF16 face rows need care.** Each is 32 bytes at 16 or 48 mod 64. A read can put it only in a row of its own
@@ -433,7 +468,22 @@ change.
 - B's entry is hardwired to L1 offset 0, so its image grows only up to the role images (`dm::IMAGE_MAX`). The role
   images are linked at `l1::roles::BASE` through the cores' reset-PC overrides, against NC's stub at `0x1_2000`. NC's
   image is at `dm::nc::IMAGE_BASE`. An image past its slot fails to link.
-- The `profile` images are the tight ones: check them first.
+- The `profile` images are the tight ones: check them first. What they add goes in calls out of the list loop
+  (`#[cold] #[inline(never)]`), behind one test of the list's trace word (`mover::entry_stamp`, `nc_entry_noted`):
+  - A `match` over the op compiles to a jump table of 250-500 bytes, one for each function that has it. A profile image
+    looks an op up in one table built at compile time from the `tt_isa` functions (`mover::OP_KINDS`).
+  - Outlining does not always save: a helper of a few instructions costs more in its calls than it holds, and many such
+    helpers once made B's image 220 bytes larger. Build each both ways.
+  - Pass an entry's words by value to a cold helper called from the list loop. An entry whose address is taken is kept
+    in memory for every list, traced or not. In `exec`, where the entry is in memory already, pass the reference: a
+    `[u32; 8]` by value is copied at each call.
+  - A flag that the first turn of a loop sets can make LLVM give that turn its own copy of the body (708 bytes in
+    `pump_reads`). A count does not.
+  - A global struct copied whole hides from LLVM that one of its fields is never set. With the in-flight caps' clock in
+    one struct with their counts, the images that set no clock (`eth_e1`, `nc_probe`, `read_loop_b`) kept the code that
+    times a wait, 140-172 bytes each. A `LocalCell` for each field drops it.
+- The images have their own `memcpy` and `memset` (`tt-firmware/src/lib.rs`): 484 bytes smaller than the compiler's, and
+  without the ~20 instructions those run before the first word of a small copy.
 - Guarded runs (blocking atomics with a deadline) are only in the probe images `guarded_t0..2`; `atomics::start`
   refuses them on the production roles.
 - On rv32im every `u64` add or multiply is several instructions. A record checks a product once and its cursor adds in
@@ -450,12 +500,17 @@ change.
 ### RISCV B's code placement
 
 - **Every baby core's instruction cache is 4 KiB: 128 sets, two 16-byte lines each**, LRU-like. A miss is about 6.9
-  cycles a line, with a sequential prefetcher (geometry measured on B and NC, capacity on all five: `probe_icache`).
+  cycles a line (geometry measured on B and NC, capacity on all five: `probe_icache`). `InstructionCache.md` lists
+  smaller caches: on our cards the measurement stands, with the prefetchers off too (`1798271932`).
+  **The prefetchers are off** in every session: a thread reset zeroes their fields (`Config` words 203 to 208, read back
+  as 0, `1798271933`). Turning them on works and gains nothing ([failed-approaches.md](failed-approaches.md)).
   Addresses share a set when `a / 16 % 128` is equal, and a third hot line in a set makes all three miss.
 - So a change's cost is where it lands, not only its size. The per-entry path is placed first (`.text.hot`,
   `sections.x`). Keep `run_entries_based` one function (splitting it cost 3.5% of a decode step), keep cold paths
   (`run_loop`, the roles' `push_parsed`) `#[cold] #[inline(never)]`, and leave the `GATHER` arm once, at its top, for
   a rare case: a test inside its loops cost every model 1.5-3%.
+- An image's functions lie in the order of their mangled names (module path, then name, a method by the number of its
+  `impl` in the crate), not of the source: a function renamed or put in a module moves, and others with it.
 - Compare a product across two images only at the same chosen block (`BlockStream::Measured` may pick another in
   another process). `TT_FIRMWARE_OVERRIDE` builds with another tree's images.
 - Placing B's per-chunk code by hand gained 1.5-2.1% for 3.1 KiB and was reverted
@@ -477,7 +532,7 @@ Much published material about these cores describes Wormhole. On Blackhole:
 - **No core has instruction RAM.** All five fetch from L1 only.
 - The ISA is RV32IM with Zicsr, Zaamo, Zba, Zbb and partial F, Zfh and Zicntr; T2 has a partial V. There is no `fdiv`
   or `fsqrt`, and denormals flush. `misa` misreports and `mhartid` is 0 on every core, so a core's identity is fixed
-  at build time. Do not emit compressed instructions, `fence.i`, `pause` (`spin_loop()`) or `ebreak`: the build's
+  at build time. Do not emit compressed instructions, `fence.i`, `pause` (`spin_loop()`), `ebreak`, `ecall` or `unimp`: the build's
   instruction gate refuses them.
 - **The L0 data cache is 64 bytes and not coherent** with NoC writes or other cores. `fence` and atomics flush it. It
   also drops about 0.8% of hits at random, so a missing fence shows up only sometimes.
@@ -526,8 +581,10 @@ number, so arm it with `Bank::own_mode`. Banks can be read while they count, abo
   `Before`.
 - **A stepped GPR and `WRCFG`.** After `ADDDMAREG`, the next `WRCFG` can read the old value and the unit works at the
   previous address. Put `datapath::gpr_settled` between them, between two tiles too: without it one output tile in a
-  run was occasionally wrong (`step246_dst_subblocks`, row 104). `SETDMAREG` then `WRCFG` needs nothing.
-  `matmul::gpr_step` steps two GPRs with no settle; it passes but is not safe by construction.
+  run was occasionally wrong (`step246_dst_subblocks`, row 104). `ScalarUnit.md` asks for that wait
+  on C0 and says that `NOP`s do not replace it. `tt_isa::hazard` refuses a program without it (`GprNotSettled`).
+- **`SETDMAREG` then `WRCFG` has no wait in our programs.** The page asks for the same one there. None has gone wrong on
+  silicon: a measurement, not a guarantee. `SETDMAREG` takes one cycle, `ADDDMAREG` three or four.
 - `REPLAY` can record a body without running it, SFPU instructions and `PACR`s in one body, on the pack role
   (2026-12-25, card 0, `1798225450`). The kernel that did is not in the tree, so no gate covers it.
 - **Configuration published from a tight `REPLAY` body** needs `STALLWAIT(EVERYTHING, CONFIG_BUSY)` between the last
@@ -619,8 +676,9 @@ number, so arm it with `Bank::own_mode`. Banks can be read while they count, abo
   (`probe_addr_mod_sweep`).
 - **`Dst` in two halves works** (`step246_dst_subblocks`): math fills one half while the packer drains the other,
   handed over by semaphores starting at `(0, 2)`. A reload into the free half by `UnpackToDst` while `MVMUL`s run
-  gives products wrong by whole terms (cause not isolated), so reloads take the half from the math role with no
-  `MVMUL` running.
+  gives products wrong by whole terms: unpacks to `Dst` and the Matrix Unit share one write path, and two writes in one
+  cycle merge, whichever halves they are for (`Dst.md`). So reloads take the half from the math role
+  with no `MVMUL` running (C4 before its post), and it takes the half back after the unpack (C1).
 - `Dst` rows from 256 (`kernel::SPILL_ROW`) survive the unpacker and packer within one kernel (`step324_route`). They
   are not kept across programs.
 - **A tile pair is bound by its `MVMUL`s.** Compute only live rows (`matmul::LiveRows`): 16 `MVMUL`s a pair instead of
@@ -703,8 +761,9 @@ it; exact integers with a wide spread do: one 1024 and seven 0.5s give 1031, not
 Codes 6, 7 and 15 are BFP8, BFP4 and BFP2 (`step92_bfp_formats`; the host's packer `tt_layout::bfp` is bit for bit the
 card's).
 
-- A tile is a 16-byte header, 64 exponent bytes (one per 16 consecutive datums), then the datums, sub-byte ones low
-  bits first: 1,104, 592 and 336 bytes in slots of 1,152, 640 and 384.
+- A tile is 64 exponent bytes (one per 16 consecutive datums), then the datums, sub-byte ones low bits first: 1,088,
+  576 and 320 bytes, each its whole slot. The unpacker steps over a 16-byte header before them and never reads it
+  (`UNPACR_Regular.md`), so its base is 16 bytes before the slot and those bytes may be another tile's.
 - Packing truncates to BF16, takes the group's largest raw exponent, rounds BFP8 magnitudes half away from zero and
   clamps, then truncates to BFP4 or BFP2. A zero magnitude loses its sign; input subnormals pack to zero; exponent-255
   significands are kept.
@@ -723,7 +782,13 @@ E0 and its L1 alone (`eth::FIRMWARE_L1`). Links here are X 3 and X 13. The trans
   named negative control can do it, after which both cards need a reset.
 - **An Ethernet tile's name on NoC #1 is `(20 + rank, 25)`**, `rank` its place among the enabled endpoints
   (`EthTile::translated`). Tensix movers write its L1 and ring its doorbell there (`step297_eth_push`).
-- **E1 stores and forwards** at about 22 GB/s between Tensix tiles, against the wire's 48-51.
+- **E1 stores and forwards**: one transfer at a time runs at about 22 GB/s between Tensix tiles, against the wire's 48-51.
+- **A NIU accepts a read or write only as fast as it moves the data**: ~0.25 us for a request of 16 KiB. A core that polls
+  for room before each request is stopped for the whole transfer (1-2 us for 64-128 KiB), and can do nothing else
+  meanwhile. Issue while `CMD_CTRL` is clear, then come back. Small requests never find it busy, so cap them by count.
+- **TT-link accepts packets in order**: an RX queue drops one whose sequence number is not the next it expects
+  (`EthernetTxRx.md`, `PACKET_DROP_CNT`). It documents no order for their writes to L1, so a receiver trusts a record's
+  data only once `OUTSTANDING_WR_CNT` is 0 (`mover::LANDING_WAIT`).
 - **A posted host write races the RX queue.** A zero-fill still in flight overwrote the tail of an incoming transfer 57
   times in 480, and 0 in 480 once it was read back first (`eth_write_fenced`).
 - **A host write can erase a remote addition.** Set a credit or doorbell word before anything can add to it, fenced,
@@ -733,7 +798,7 @@ E0 and its L1 alone (`eth::FIRMWARE_L1`). Links here are X 3 and X 13. The trans
 - **`link_flap_count` is not a fault signal.** It rises on an idle, healthy link. Look at `rx_link_up`, retrains,
   uncorrected codewords and drop counts. A link that is not up on both ends wants a reset, not a code change; tests
   wait 10 s for the links first.
-- **A sender list longer than its 48 KB region streams through it as a ring** (`tt_kernels::link::stream`,
+- **A sender list longer than its 64 KiB region streams through it as a ring** (`tt_kernels::link::stream`,
   `silicon_mesh_stream`). A few slots run E1 dry for microseconds, not to failure. A stream that stops being refilled
   fails by name after 10 s and stops the mesh. `LIMIT` is never written 0 while work is pending: E1 reads 0 as
   "nothing loaded".
@@ -764,8 +829,8 @@ What does order the cards is the exchanges, made in one order on both (`tensor::
 - **The VM needs `viommu=virtio`.** The emulated Intel vIOMMU broke the passed-through NVMe drive (`I/O tag ...
   timeout`, `IO_PAGE_FAULT`).
 - **An NVMe drive sleeps between decode steps.** 16 cold 4 KiB reads take 1.75 ms back to back and 5-8 ms after 10-120
-  ms idle. A lookup from SSD therefore keeps the drive awake while it is in use (`qwen4::ple::KeepAwake`). Time such
-  an input with gaps between reads, and with rows not read before.
+  ms idle. A lookup from SSD therefore keeps the drive awake while it is in use (`KeepAwake`,
+  `qwen4/ple/keep_awake.rs`). Time such an input with gaps between reads, and with rows not read before.
 
 ## Capacity of a card and of a capture
 

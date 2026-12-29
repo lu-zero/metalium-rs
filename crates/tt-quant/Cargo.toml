@@ -1,0 +1,28 @@
+[package]
+name = "tt-quant"
+description = "Offline post-training quantization into Blackhole's block-float formats, and what each format costs a model"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+burn.workspace = true
+burn-flex.workspace = true
+burn-tt.workspace = true
+tt-isa.workspace = true
+tt-layout.workspace = true
+tt-models.workspace = true
+# The Hessians' and the error feedback's products: burn-flex's own kernel, already in the tree.
+gemm = "0.19"
+memmap2.workspace = true
+rayon.workspace = true
+safetensors.workspace = true
+serde = { workspace = true, features = ["std"] }
+# Costs read back must be those written, to the last bit: scores are kept by their digest.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2 = "0.10"
+
+[lints]
+workspace = true

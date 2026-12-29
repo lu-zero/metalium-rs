@@ -13,9 +13,9 @@
 //!   wraps around the grid. The caller's rectangle is always `start <= end`; the
 //!   NoC #1 encoding swaps the corners itself (`Coordinates.md`: broadcasts
 //!   need Start and End swapped on the mirrored NoC).
-//! * Reads, atomics, `NOC_BRCST_EXCLUDE` (no documented
-//!   layout; written zero, since silicon keeps whatever an earlier program left),
-//!   the Y-major route and the initiator as a recipient.
+//! * Reads, atomics, `NOC_BRCST_EXCLUDE` (tiles left out of the rectangle, laid out in
+//!   `MemoryMap.md`; written zero, since silicon keeps whatever an
+//!   earlier program left), the Y-major route and the initiator as a recipient.
 //!
 //! Completion is **not** `NIU_MST_REQS_OUTSTANDING_ID`: a response-marked
 //! broadcast increments it once and decrements it once per recipient

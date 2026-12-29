@@ -33,7 +33,9 @@ tt-metal: it is a reference and a measuring stick.
 | Llama-3.1-8B, tensor parallel over four dies (QB2) | 131 tokens/s a user in CI | `models/demos/llama31_8b_qb2` |
 | gpt-oss-20b, p150, batch 1 | 14.73 tokens/s, first token 541 ms | `model_targets.yaml:537-548` |
 | Decode products of the 8B, 32 rows, p150b, BFP8 HiFi2, 2 readers a bank | W1/W3 129 us (454 GB/s), W2 127 (462), QKV 65 | `f2c0b2623fe` |
-| GEMM, p150, 11x10 | 239.5 TFLOPS BF16 HiFi2, 472 BFP8 LoFi, 517 BFP4 LoFi, 168.55 HiFi4 | `tech_reports/GEMM_FLOPS/GEMM_FLOPS.md:339-430` |
+| GEMM, p150, 11x10, out of the box, operands in GDDR | 239.5 TFLOPS BF16 HiFi2, 472 BFP8 LoFi, 517 BFP4 LoFi | `tech_reports/GEMM_FLOPS/GEMM_FLOPS.md:339-430` |
+| GEMM, 11x10, tuned, `A` and the result in L1 | 268.0 TFLOPS BF16 HiFi2, 142.4 BF16 HiFi4, 527.0 BFP8 LoFi | the same, "All Data" (read 2026-12-27) |
+| GEMM, 13x10, tuned (130 tiles, more than any card here has) | 317.6 TFLOPS BF16 HiFi2, 168.55 BF16 HiFi4 | the same |
 | ResNet-50, p150, batch 16 / 32 | 11,864 / 14,958 images/s (BFP8, LoFi) | `.../resnet50/blackhole/tests/test_perf_device_resnet50.py:16-21` |
 | ViT-base, p150, batch 10 | ~3,700 images/s (BFP8, HiFi2) | `.../vit/blackhole/README.md:26` |
 | A traced program's dispatch | 1.29 us minimal, 1.67 with circular buffers on every core, ~4.6 with 8 kernel groups | `pgm_dispatch_blackhole_golden.json` |

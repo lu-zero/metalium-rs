@@ -1,7 +1,7 @@
 # SmolLM2 (Llama architecture)
 
 A dense decoder: RMSNorm, rotary positions, grouped-query attention, a SwiGLU MLP, a tied output head. The code runs
-any [`LlamaConfig`](../llama.rs); two checkpoints are presets.
+any [`LlamaConfig`](config.rs); two checkpoints are presets.
 
 | | `SMOLLM2_135M` | `SMOLLM2_1_7B_INSTRUCT` |
 |---|---|---|
@@ -18,7 +18,11 @@ for 8,192 positions.
 
 | File | What |
 |---|---|
-| [`../llama.rs`](../llama.rs) | The configuration, the model, its growing cache (`KvCache`, the reference) and its fixed-shape cache and passes |
+| [`../llama.rs`](../llama.rs) | The model, its projections fused and dealt over cards, its embedding and head |
+| [`config.rs`](config.rs), [`load.rs`](load.rs) | `LlamaConfig` and its presets; loading, and the model as a numeric contract stores it |
+| [`layer.rs`](layer.rs) | One layer: attention and the MLP |
+| [`cache.rs`](cache.rs) | The growing cache (`KvCache`) and the fixed-shape one (`LlamaCache`) |
+| [`eager.rs`](eager.rs), [`fixed.rs`](fixed.rs) | The passes over each: the reference, and what a trace captures |
 | [`../generate.rs`](../generate.rs) | Traced generation of any decoder: chunks, steps, samplers ([overview](../../README.md)) |
 | [`../batched.rs`](../batched.rs) | `TracedBatch`: up to 32 sequences a step |
 | [`../quant.rs`](../quant.rs) | Weight formats by name (`Plan`), native and emulated |

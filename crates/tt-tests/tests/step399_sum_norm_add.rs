@@ -3,7 +3,7 @@
 //! `n = norm(y) h`, rounded to BF16.
 //!
 //! - Bit for bit its programs run by the interpreter (`sandwich::reference`), at a step's rows, a
-//!   ragged two tile rows and a chunk's, F32 and BF16 parts, with and without `n`.
+//!   ragged two tile rows and a chunk's, F32, BF16 and BFP8 parts, with and without `n`.
 //! - Those programs give the values within the bound derived in [`bound`] of the same formula in
 //!   f64: the oracle that owes the programs nothing.
 //! - An infinity in a row leaves that row's results not finite and no other's.
@@ -17,6 +17,7 @@ use tt_kernels::sandwich::{linked_ops, reference};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::kernel::Out;
 use tt_kernels::tensor::{self, DramTensor, Elem, Pad};
+use tt_tests::bfp8::round_trip;
 use tt_ttsim::fork_scope;
 
 const EPS: [f32; 2] = [1e-5, 1e-6];
@@ -60,6 +61,10 @@ fn upload<T: tt_device::Transport>(
 ) -> DramTensor {
     if elem == Elem::F32 {
         return s.upload(v, rows, cols).unwrap();
+    }
+    if elem == Elem::BFP8 {
+        let format = tt_kernels::bfp::BfpFormat::Bfp8;
+        return s.upload_bfp(v, rows, cols, format).unwrap();
     }
     let short: Vec<u16> = v.iter().map(|x| (x.to_bits() >> 16) as u16).collect();
     DramTensor::from_bf16(s.upload_bf16(&short, rows, cols).unwrap(), Pad::Undefined)
@@ -193,8 +198,20 @@ fn check<T: tt_device::Transport>(s: &mut Session<T>, cases: &[([usize; 2], bool
         tensor::probe_bf16_result(Out::Bf16AsFp32);
     }
     for &([rows, cols], one_op) in cases {
-        let case = Case::new(rows, cols);
-        for (elem, then) in [(Elem::BF16, true), (Elem::F32, true), (Elem::BF16, false)] {
+        for (elem, then) in [
+            (Elem::BF16, true),
+            (Elem::F32, true),
+            (Elem::BF16, false),
+            (Elem::BFP8, true),
+            (Elem::BFP8, false),
+        ] {
+            let mut case = Case::new(rows, cols);
+            if elem == Elem::BFP8 {
+                // What the tiles hold, which is not what was put in them.
+                let held = case.parts.each_ref().map(|p| round_trip(p, rows, cols));
+                assert_ne!(held, case.parts);
+                case.parts = held;
+            }
             let what = format!("[{rows}, {cols}] of {elem:?} parts, then: {then}");
             let before = linked_ops();
             let (y, n) = case.run(s, elem, then);
@@ -393,6 +410,19 @@ fn on_tt_it_is_one_op_eager_and_traced() {
             let (y, n) = run(&a, &b, &x).expect("one op");
             let data = |t: Tensor<Tt, 3>| bits(&t.into_data().to_vec::<f32>().unwrap());
             assert_eq!([data(y), data(n.unwrap())], want, "eager");
+            // Parts held in BFP8, which the op reads as they lie; one alone is widened.
+            use burn_tt::storage::{StorageFormat, TensorStorageExt};
+            let mut held = Case::new(ROWS, COLS);
+            held.parts[0] = round_trip(&held.parts[0], ROWS, COLS);
+            let sa = a.clone().with_storage(StorageFormat::Bfp8);
+            let (y, n) = run(&sa, &b, &x).expect("one op");
+            let got = [data(y), data(n.unwrap())];
+            assert_eq!(got, predicted(&held), "one part stored");
+            held.parts[1] = round_trip(&held.parts[1], ROWS, COLS);
+            let sb = b.clone().with_storage(StorageFormat::Bfp8);
+            let (y, n) = run(&sa, &sb, &x).expect("one op");
+            let got = [data(y), data(n.unwrap())];
+            assert_eq!(got, predicted(&held), "both parts stored");
             let handle = |t: &Tensor<Tt, 3>| {
                 burn_tt::resolve_float_tensor(&t.clone().into_primitive().tensor())
             };

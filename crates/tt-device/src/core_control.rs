@@ -84,12 +84,42 @@ pub const CYCLES_PER_POLL: u32 = 512;
 /// this", not "the host asked too quickly".
 pub const SILICON_MIN_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// How long a wait may take: simulated cycles on the simulator, wall-clock time on silicon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitLimit {
+    pub cycles: u64,
+    pub silicon: std::time::Duration,
+}
+
+impl WaitLimit {
+    /// `cycles`, read on silicon as nanoseconds and at least [`SILICON_MIN_WAIT`].
+    pub fn cycles(cycles: u64) -> Self {
+        WaitLimit {
+            cycles,
+            silicon: std::time::Duration::from_nanos(cycles).max(SILICON_MIN_WAIT),
+        }
+    }
+}
+
 /// Wall-clock allowance for the local-data-RAM zeroing after a release.
 ///
 /// [`tensix::LOCAL_RAM_ZEROING_CYCLES`] is 2048 cycles, about 2 µs at the baby
 /// cores' clock; this is fifty times that, which costs nothing next to a single
 /// round trip through a TLB window and does not depend on knowing the clock.
 pub const LOCAL_RAM_ZEROING_WALL: std::time::Duration = std::time::Duration::from_micros(100);
+
+/// Refuse an image that would leave a Tensix tile's L1.
+fn refuse_outside_l1(load_address: u64, len: usize) -> Result<()> {
+    let end = load_address.checked_add(len as u64);
+    if end.is_none_or(|end| end > tensix::L1_SIZE) {
+        return Err(TransportError::OutOfBounds {
+            bar: crate::Bar::Bar0,
+            offset: load_address,
+            len: len as u64,
+        });
+    }
+    Ok(())
+}
 
 impl<T: Transport> Device<T> {
     /// Read the tile-wide soft-reset register.
@@ -212,7 +242,8 @@ impl<T: Transport> Device<T> {
     ) -> Result<()> {
         let core = Core::NC;
         let stub_at = core.default_reset_pc() as u64;
-        if load_address + image.len() as u64 > tensix::L1_SIZE || load_address < tt_isa::dm::LIST {
+        refuse_outside_l1(load_address, image.len())?;
+        if load_address < tt_isa::dm::LIST {
             return Err(TransportError::OutOfBounds {
                 bar: crate::Bar::Bar0,
                 offset: load_address,
@@ -274,14 +305,7 @@ impl<T: Transport> Device<T> {
         image: &[u8],
         load_address: u64,
     ) -> Result<()> {
-        if load_address + image.len() as u64 > tensix::L1_SIZE {
-            return Err(TransportError::OutOfBounds {
-                bar: crate::Bar::Bar0,
-                offset: load_address,
-                len: image.len() as u64,
-            });
-        }
-
+        refuse_outside_l1(load_address, image.len())?;
         self.set_core_reset(window, tile, core, true)?;
         self.write(window, tile, load_address, image)?;
         // L1 survives a run on silicon, so the previous image's `RUNNING` or
@@ -326,27 +350,6 @@ impl<T: Transport> Device<T> {
             tile,
             tensix::SOFT_RESET_0,
             current & !tensix::BACKEND_RESET_MASK,
-        )
-    }
-
-    /// Hold the Tensix backend in soft reset: the inverse of
-    /// [`Device::release_tensix_backend`], leaving the baby RISC-V cores alone.
-    ///
-    /// For negative controls on silicon, where the backend's state outlives the
-    /// process that set it -- so "never released it" is not the same as "held".
-    /// **Fatal on the simulator**, which accepts only the baby RISC-V bits of
-    /// `SOFT_RESET_0` (divergence row 16).
-    pub fn hold_tensix_backend<N: NocId>(
-        &mut self,
-        window: &Window,
-        tile: NocCoord<N>,
-    ) -> Result<()> {
-        let current = self.read_soft_reset(window, tile)?;
-        self.write32(
-            window,
-            tile,
-            tensix::SOFT_RESET_0,
-            current | tensix::BACKEND_RESET_MASK,
         )
     }
 
@@ -441,22 +444,24 @@ impl<T: Transport> Device<T> {
     ) -> Result<u64> {
         let size = u64::from(core.local_data_ram_size());
         let base = core.local_data_ram_noc_address();
+        // For the refusals' text too, which name offsets no address holds.
+        let address = base.saturating_add(offset);
         if offset % 4 != 0 || len % 4 != 0 {
             return Err(TransportError::Hazard {
-                address: base + offset,
+                address,
                 reason: "local data RAM is reached one aligned dword at a time",
             });
         }
         if offset.checked_add(len as u64).is_none_or(|end| end > size) {
             return Err(TransportError::Hazard {
-                address: base + offset,
+                address,
                 reason: "outside this core's local data RAM; a T-core's 8 KiB window \
                          holds only 4 KiB of RAM and the upper half is undocumented",
             });
         }
         if self.is_core_in_reset(window, tile, core)? {
             return Err(TransportError::Hazard {
-                address: base + offset,
+                address,
                 reason: "the core is held in soft reset, and its local data RAM does \
                          not answer the NoC then: the access would hang it. Release \
                          the core first, e.g. with Device::park_core",
@@ -472,7 +477,7 @@ impl<T: Transport> Device<T> {
             }
             self.released.remove(&key);
         }
-        Ok(base + offset)
+        Ok(address)
     }
 
     /// Read the firmware mailbox status word.
@@ -513,28 +518,89 @@ impl<T: Transport> Device<T> {
         status_addr: u64,
         panic_code_addr: u64,
         budget_cycles: u64,
+        predicate: impl FnMut(u32) -> bool,
+    ) -> Result<std::result::Result<u32, WaitError>> {
+        let panic_code = Some(panic_code_addr);
+        self.poll(
+            window,
+            tile,
+            status_addr,
+            panic_code,
+            WaitLimit::cycles(budget_cycles),
+            predicate,
+        )
+    }
+
+    /// [`Device::wait_for_mailbox`] on role mailbox `mb`, for as long as `limit` says: a caller
+    /// that has a use for an early answer may ask for less than [`SILICON_MIN_WAIT`].
+    pub fn wait_for_role<N: NocId>(
+        &mut self,
+        window: &Window,
+        tile: NocCoord<N>,
+        mb: mailbox::role::Mailbox,
+        limit: WaitLimit,
+        predicate: impl FnMut(u32) -> bool,
+    ) -> Result<std::result::Result<u32, WaitError>> {
+        self.poll(
+            window,
+            tile,
+            mb.status(),
+            Some(mb.panic_code()),
+            limit,
+            predicate,
+        )
+    }
+
+    /// [`Device::wait_for_mailbox`] against a hardware register, which holds
+    /// no firmware status: [`WaitError::Panicked`] is never returned.
+    pub(crate) fn wait_for_register<N: NocId>(
+        &mut self,
+        window: &Window,
+        tile: NocCoord<N>,
+        address: u64,
+        budget_cycles: u64,
+        predicate: impl FnMut(u32) -> bool,
+    ) -> Result<std::result::Result<u32, WaitError>> {
+        self.poll(
+            window,
+            tile,
+            address,
+            None,
+            WaitLimit::cycles(budget_cycles),
+            predicate,
+        )
+    }
+
+    /// The poll of both: `panic_code` is where firmware says why it panicked,
+    /// if the word at `address` is a status of firmware's.
+    fn poll<N: NocId>(
+        &mut self,
+        window: &Window,
+        tile: NocCoord<N>,
+        address: u64,
+        panic_code: Option<u64>,
+        limit: WaitLimit,
         mut predicate: impl FnMut(u32) -> bool,
     ) -> Result<std::result::Result<u32, WaitError>> {
         let mut waited = 0u64;
         let deadline = (!self.transport().is_simulated()).then(|| {
             let started = std::time::Instant::now();
-            let limit = std::time::Duration::from_nanos(budget_cycles).max(SILICON_MIN_WAIT);
-            (started, started + limit)
+            (started, started + limit.silicon)
         });
         loop {
-            let value = self.read32(window, tile, status_addr)?;
+            let value = self.read32(window, tile, address)?;
             if predicate(value) {
                 return Ok(Ok(value));
             }
             // Report a panic as itself rather than letting it time out: the
             // firmware has already said what went wrong.
-            if value == status::PANICKED {
-                let code = self.read32(window, tile, panic_code_addr)?;
+            if let Some(at) = panic_code.filter(|_| value == status::PANICKED) {
+                let code = self.read32(window, tile, at)?;
                 return Ok(Err(WaitError::Panicked { code }));
             }
             let expired = match deadline {
                 Some((_, end)) => std::time::Instant::now() >= end,
-                None => waited >= budget_cycles,
+                None => waited >= limit.cycles,
             };
             if expired {
                 return Ok(Err(WaitError::TimedOut {
@@ -559,5 +625,150 @@ impl<T: Transport> Device<T> {
         core: Core,
     ) -> Result<u32> {
         self.read32(window, tile, core.pc_snapshot())
+    }
+}
+
+/// A transport whose registers change between reads, for the polls and refusals of this module,
+/// [`crate::ethernet`] and [`crate::trace`].
+#[cfg(test)]
+pub(crate) mod fake {
+    use super::*;
+    use crate::tlb::{self, WindowKind};
+    use crate::{Bar, ConfigOffset};
+    use std::collections::HashMap;
+    use tt_isa::noc::Noc0;
+
+    /// What a register reads the `n`th time (from 0).
+    type Script = Box<dyn FnMut(u32) -> u32>;
+
+    /// Every tile alike, reached through one 2 MiB window: scripted dwords, and zero elsewhere.
+    #[derive(Default)]
+    pub(crate) struct ScriptedTile {
+        scripts: HashMap<u64, (u32, Script)>,
+        /// The first two configuration words of the window last pointed.
+        window: [u32; 2],
+        /// Tile addresses read, and those written with the first dword.
+        pub(crate) reads: Vec<u64>,
+        pub(crate) writes: Vec<(u64, u32)>,
+    }
+
+    impl ScriptedTile {
+        pub(crate) fn reading(at: u64, script: impl FnMut(u32) -> u32 + 'static) -> Self {
+            let mut tile = Self::default();
+            tile.scripts.insert(at, (0, Box::new(script)));
+            tile
+        }
+
+        fn tile_address(&self, bar_offset: u64) -> u64 {
+            let [low, high] = self.window.map(u64::from);
+            let size = WindowKind::TwoMib.size();
+            (low | (high & 0x7FF) << 32) * size + bar_offset % size
+        }
+    }
+
+    impl Transport for ScriptedTile {
+        fn bar_read(&mut self, _bar: Bar, offset: u64, dst: &mut [u8]) -> Result<()> {
+            let at = self.tile_address(offset);
+            self.reads.push(at);
+            dst.fill(0);
+            if let Some((n, script)) = self.scripts.get_mut(&at) {
+                dst.copy_from_slice(&script(*n).to_le_bytes());
+                *n += 1;
+            }
+            Ok(())
+        }
+
+        fn bar_write(&mut self, bar: Bar, offset: u64, src: &[u8]) -> Result<()> {
+            let word = src
+                .first_chunk()
+                .map_or(0, |dword| u32::from_le_bytes(*dword));
+            if bar == Bar::Bar0 && offset >= tlb::CONFIG_BASE {
+                let field = (offset - tlb::CONFIG_BASE) / 4 % 3;
+                if let Some(w) = self.window.get_mut(field as usize) {
+                    *w = word;
+                }
+            } else {
+                self.writes.push((self.tile_address(offset), word));
+            }
+            Ok(())
+        }
+
+        fn config_read32(&mut self, _offset: ConfigOffset) -> Result<u32> {
+            Ok(0xB140_1E52)
+        }
+
+        fn tick(&mut self, _n: u32) {}
+
+        fn is_simulated(&self) -> bool {
+            true
+        }
+    }
+
+    pub(crate) fn device(tile: ScriptedTile) -> Device<ScriptedTile> {
+        Device::open(tile).unwrap()
+    }
+
+    pub(crate) fn tile() -> NocCoord<Noc0> {
+        NocCoord::new(3, 4).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake::{device, tile, ScriptedTile};
+    use super::*;
+    use crate::tlb::WindowKind;
+
+    /// An image that leaves L1, or whose end wraps around the address space, is refused before
+    /// its core is touched.
+    #[test]
+    fn an_image_outside_l1_is_refused_before_any_traffic() {
+        let mut d = device(ScriptedTile::default());
+        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+        for at in [
+            tensix::L1_SIZE - 4,
+            tensix::L1_SIZE,
+            u64::MAX - 7,
+            u64::MAX - 3,
+        ] {
+            for r in [
+                d.load_and_start(&w, tile(), Core::T0, &[0; 8], at),
+                d.load_and_start_together(&w, tile(), &[(Core::T0, &[0; 8], at)]),
+                d.load_and_start_nc(&w, tile(), &[0; 8], at),
+            ] {
+                let e = r.unwrap_err();
+                assert!(
+                    matches!(e, TransportError::OutOfBounds { .. }),
+                    "{at:#x}: {e}"
+                );
+            }
+        }
+        let t = d.transport();
+        assert!(t.reads.is_empty() && t.writes.is_empty(), "no traffic");
+    }
+
+    #[test]
+    fn a_local_ram_offset_no_address_holds_is_a_refusal() {
+        let mut d = device(ScriptedTile::default());
+        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+        for offset in [u64::MAX, u64::MAX - 3] {
+            let r = d.local_ram_write(&w, tile(), Core::T0, offset, &[0; 4]);
+            let e = r.unwrap_err();
+            assert!(matches!(e, TransportError::Hazard { .. }), "{e}");
+        }
+        assert!(d.transport().writes.is_empty());
+    }
+
+    /// Firmware's panic word is one in a mailbox, and any other value in a register.
+    #[test]
+    fn only_a_mailbox_reports_a_panic() {
+        const AT: u64 = mailbox::STATUS;
+        let panicked = || ScriptedTile::reading(AT, |_| status::PANICKED);
+        let mut d = device(panicked());
+        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+        let r = d.wait_for_status(&w, tile(), 1024, |_| false).unwrap();
+        assert!(matches!(r, Err(WaitError::Panicked { code: 0 })), "{r:?}");
+        let r = d.wait_for_register(&w, tile(), AT, 1024, |_| false);
+        assert!(matches!(r.unwrap(), Err(WaitError::TimedOut { .. })));
     }
 }

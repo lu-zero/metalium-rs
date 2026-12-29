@@ -35,7 +35,7 @@ use crate::code::{Code, Loop};
 pub const MAX_K: usize = 16;
 
 /// The smallest key in sign-magnitude order: a column past the row's end, and an empty entry.
-const NONE: u32 = 0xffff_ffff;
+pub(super) const NONE: u32 = 0xffff_ffff;
 /// A key above every canonical key (whose largest is the quiet NaN `0x7fc0_0000`): the round
 /// before the first.
 const ABOVE: u32 = 0x7fff_ffff;
@@ -61,15 +61,15 @@ const fn index_at(s: usize) -> u32 {
 
 /// The `Dst` addresses of the four column groups of tile rows `4 g..4 g + 4`: the even and odd
 /// columns of its face-rows in the left face, then the right.
-pub fn groups(g: usize) -> [u32; 4] {
-    assert!(g < 8, "row group {g} of a tile's eight");
+pub const fn groups(g: usize) -> [u32; 4] {
+    assert!(g < 8, "a row group of a tile's eight");
     let base = (g % 4) as u32 * 4 + (g / 4) as u32 * 32;
     [base, base + 2, base + 16, base + 18]
 }
 
 /// The column a lane of the group at `o` holds, past its `2 (lane & 7)`: the odd columns' one and
 /// the right face's sixteen.
-fn column_base(o: u32) -> i32 {
+pub(super) fn column_base(o: u32) -> i32 {
     i32::from(o & 2 != 0) + if o % 32 >= 16 { 16 } else { 0 }
 }
 
@@ -90,7 +90,7 @@ fn lane_column_in(p: &mut Program, o: u32, r: LReg) {
 }
 
 /// `x` in `L0` as its key: NaN the positive quiet NaN, `-0` `+0`. Uses `L4`, `L5`.
-fn canonical(p: &mut Program) {
+pub(super) fn canonical(p: &mut Program) {
     p.loadi_bits(LReg::L4, 0x7fff_ffff);
     p.and(LReg::L0, LReg::L4, LReg::L5);
     p.loadi_bits(LReg::L4, 0x7f80_0000);
@@ -396,14 +396,15 @@ pub fn finish(g: usize, k: usize) -> Code {
         .then(looped(index_round(g, k)))
 }
 
-/// A top-k kernel's three roles over `tiles` input tiles at `layout` (one output): the math role
-/// `prologue`, `body` once a tile (stored once and repeated), then `finish` with its loops.
+/// A top-k kernel's three roles over `tiles` input tiles at `layout`, an output tile from each of the
+/// `Dst` rows `outs`, in the slots from `layout.out_at`: the math role `prologue`, `body` once a tile (stored once and repeated), then `finish` with its loops.
 pub fn roles(
     layout: &super::reduce::Layout,
     tiles: usize,
     prologue: &[Instruction],
     body: &[Instruction],
     finish: &Code,
+    outs: &[u32],
 ) -> ([Vec<Instruction>; 3], [Vec<Loop>; 3]) {
     use crate::datapath::{
         clear_unpacker0_adcs, config_program, pack_tile_from_dst, state_id, thread_config,
@@ -450,10 +451,10 @@ pub fn roles(
     math.ins.extend(sync::post_after(Unit::Sfpu, s.computed));
     let mut pack = vec![state_id()];
     pack.extend(sync::take(s.computed, Before::PACKER));
-    pack.extend(pack_tile_from_dst(
-        layout.out_at + tt_isa::dm::TILE_DATA,
-        OUT_ROW,
-    ));
+    for (i, &row) in outs.iter().enumerate() {
+        let at = layout.out_at + i as u64 * tt_isa::dm::TILE_SLOT;
+        pack.extend(pack_tile_from_dst(at + tt_isa::dm::TILE_DATA, row));
+    }
     pack.extend(sync::post_after(Unit::Packer, s.packed));
     pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
     (

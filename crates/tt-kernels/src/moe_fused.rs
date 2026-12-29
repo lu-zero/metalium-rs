@@ -222,6 +222,7 @@ fn swiglu_mul_col_roles(
     // Pack role: pack `ft` tiles from `OUT_ROW` into `h_at` at `h_slot` stride.
     let pack_fmt = match out {
         Out::Bf16 | Out::Bf16Unrounded => tt_isa::tile::L1Format::Bf16,
+        Out::Bfp8 => tt_isa::tile::L1Format::Bfp8,
         Out::Fp32 | Out::Bf16AsFp32 => tt_isa::tile::L1Format::Fp32,
     };
     let mut pack = vec![state_id()];
@@ -481,6 +482,7 @@ pub(crate) fn moe_grouped_fused(
 ) -> Result<Work> {
     let h_elem = match h_out {
         Out::Bf16 | Out::Bf16Unrounded => Elem::BF16,
+        Out::Bfp8 => Elem::BFP8,
         Out::Fp32 | Out::Bf16AsFp32 => Elem::F32,
     };
     let edge = |p: Option<TileFormat>| p.map_or(Elem::F32, Elem::Packed);

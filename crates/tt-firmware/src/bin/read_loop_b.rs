@@ -157,7 +157,7 @@ pub extern "Rust" fn firmware_main() -> ! {
             spin()
         }
         noc::set_cap(txn, rd(rl::CAP));
-        noc::set_read_path(m == mode::FAST);
+        noc::forget_read_initiator();
         let (start, end) = (rd(rl::REQUEST + 8), rd(rl::RET_END));
         // One untimed repetition: the instruction cache, the NIU and the DRAM
         // pages warm, as the mover's benches' warm-up list does.

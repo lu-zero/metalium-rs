@@ -5,9 +5,15 @@ status: "accepted"
 affected_paths:
   - "docs/learnings/dataflow-compiler.md"
   - "crates/tt-kernels/src/tensor.rs"
+  - "crates/tt-kernels/src/tensor/work.rs"
+  - "crates/tt-kernels/src/tensor/matmul_dram.rs"
   - "crates/tt-kernels/src/session.rs"
+  - "crates/tt-kernels/src/session/segments.rs"
+  - "crates/tt-kernels/src/session/linking.rs"
+  - "crates/tt-kernels/src/session/enqueue.rs"
   - "crates/tt-kernels/src/l1.rs"
   - "crates/tt-kernels/src/residency.rs"
+  - "crates/tt-kernels/src/residency/**"
   - "crates/burn-tt/src/fusion/mod.rs"
 ---
 

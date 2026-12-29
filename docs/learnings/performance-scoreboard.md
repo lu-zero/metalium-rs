@@ -39,18 +39,20 @@ reference contract. A row without a letter does no model arithmetic.
 
 | Workload | Now | What binds it |
 |---|---|---|
-| **Qwen4-35B-A3B**, 40 layers, two cards as a layer pipeline, *P*, two tokens guessed a round (the default); 4,096 positions | **38.08 ms** a greedy token, 40.14 sampled (`1798130655`, 2026-12-24, [log](performance-log.md#qwen4-35b-a3b-two-tokens-guessed-a-round-on-by-default-2026-12-24-cards-0-and-1)) | a round is 94.6 ms for 2.31 tokens: guesses 10.0, stages 42.4 + 42.3 |
+| **Qwen4-35B-A3B**, 40 layers, two cards as a layer pipeline, *P*, two tokens guessed a round (the default); 4,096 positions | **38.08 ms** a greedy token, 40.14 sampled (`1798130655`, 2026-12-24, [log](performance-log.md#qwen4-35b-a3b-two-tokens-guessed-a-round-on-by-default-2026-12-24-cards-0-and-1)) | a round is 94.6 ms for 2.31 tokens: guesses 10.0, stages 42.4 + 42.3 ([where it goes](../../crates/tt-models/src/qwen4/benchmarks/README.md)) |
 | the same at 131,072 positions | **48.76 ms** greedy, 48.59 sampled, with the live server's block choices (`1798221236`, 2026-12-25) | a round 104.6 ms |
 | the same without guesses (`TT_GEN_GUESS=0`) | 53.08 ms at 9,216 positions (`1798084204`), 55.10 at 131,072 (2026-12-24, [log](performance-log.md#qwen4-35b-a3b-a-decode-steps-delta-rule-by-the-block-op-and-its-router-by-one-matmul-kept-2026-12-24-cards-0-and-1)) | |
 | the same, two conversations at once (`--slots 2`), 4,096 positions | **26.9-28.5 ms** a greedy token for the two together, 53.7-57.0 each, 46.8-51.0 one alone (`1798165537`, 2026-12-25, [log](performance-log.md#qwen4-35b-a3b-two-conversations-at-once-on-the-pipeline-2026-12-25-cards-0-and-1)) | one card idles during the guesses |
 | the same, served, two slots of 131,072 positions | **54.9 and 43.8 ms** a token for two users, 39.3-52.2 for one (2026-12-25, [log](performance-log.md#a-refused-capture-moves-no-programs-on-units-that-had-room-2026-12-25-cards-0-and-1)) | a reply waits up to 3.6 s while another's long prompt is read |
 | the same, prefill of 8,192 tokens | **3,170.7 ms** in 2,048-row chunks (`1798066413`), 3,195.8 in 1,024 (`1798065436`), 2026-12-23, [log](performance-log.md#qwen4-35b-a3b-levers-3a-3b-and-3c-together-on-the-whole-model-kept-2026-12-23-cards-0-and-1); with the guessing layer, as served, **3,215.6** in 1,024 (`1798229050`, 2026-12-25, [log](performance-log.md#a-sequences-running-state-kept-by-one-copy-op-2026-12-25-cards-0-and-1)) | target 3,000 ms; the pipeline's ends (2,048) or the chunk's own time (1,024) |
 | the same, served at 131,072 positions | first text **53.5 s** after 100,048 tokens (2026-12-23); 262,144 positions: 151.3 s after 240,048 | the chunks |
-| the same, a server's start at 131,072 positions | ready in **90 s** from saved traces (`TT_TRACE_SNAPSHOTS=1`, 2026-12-26, [log](performance-log.md#qwen4-35b-a3b-a-servers-start-from-saved-traces-2026-12-26-cards-0-and-1)); without them **219-241 s** warm (2026-12-25, [log](performance-log.md#qwen4-35b-a3b-a-servers-start-with-a-thread-a-card-2026-12-25-cards-0-and-1)); with one server thread, 325 s, and on an older build 416 after a kernel change and 547 cold ([log](performance-log.md#qwen4-35b-a3b-a-servers-start-cold-after-a-kernel-change-and-warm-2026-12-25-cards-0-and-1)) | load 72 s; the trace build, 138-148 s, is 7.7 s from saved traces |
-| Qwen4, its first four layers, one card, *P*, cache 9,216, card clock | a 1,024-row chunk **77.05 ms**, a step 8.57 (`1798064019`, 2026-12-23); a step since then 8.18 (`1798075353`), a pass of three rows 12.29 (`1798098030`), 2026-12-24 | programs copied back each chunk |
+| the same, a server's start at 131,072 positions | ready in **45 s** from saved traces (`TT_TRACE_SNAPSHOTS=1`, 2026-12-26, [log](performance-log.md#two-servers-starts-from-saved-traces-weights-packed-by-the-strip-2026-12-26-cards-0-and-1)), 559 s with empty caches; warm without saved traces 219-241 s, with an older load of 72-83 s (2026-12-25, [log](performance-log.md#qwen4-35b-a3b-a-servers-start-with-a-thread-a-card-2026-12-25-cards-0-and-1)); with one server thread, 325 s, and on an older build 416 after a kernel change and 547 cold ([log](performance-log.md#qwen4-35b-a3b-a-servers-start-cold-after-a-kernel-change-and-warm-2026-12-25-cards-0-and-1)) | the load, 30 s: 15 s packing and 5 s sending a card, the rest not split; the traces are put back in 5.8 s |
+| Qwen4, its first four layers, one card, *P*, cache 9,216, card clock | a 1,024-row chunk **77.05 ms**, a step 8.57 (`1798064019`, 2026-12-23); a step now **7.13**, host clock (`1798407863`-`1798408388`, 2026-12-27, [log](performance-log.md#a-cheaper-handoff-between-a-streams-batches-2026-12-27-card-1)), a pass of three rows 12.29 (`1798098030`), 2026-12-24 | programs copied back each chunk |
 | Qwen4 as tensor parallel (`tp:0,1`) instead of the pipeline | 8,192-token prefill 41.88 s, decode 84.09 ms (`1797736069`, 2026-12-20, [log](performance-log.md#the-whole-model-on-two-cards-2026-12-20)) | replicated work; not re-measured since the pipeline |
-| **Muse Glimmer 1.5** (30B), two cards, tensor parallel, *P*, four sequences, 8,192 positions | a step of four **54.05 ms** (74.0 tokens/s together), a chunk of 960 **403.3 ms**, its weights streamed (`1798122222`), 2026-12-24, [log](performance-log.md#weight-streaming-a-chunks-products-over-resident-strips-of-a-kept-2026-12-24-card-0) | step at 53% of the weights' floor, chunk at 18% of the products' |
-| the same at 262,144 positions | a step, every slot full, 73.90 ms; a prompt of 262,377 tokens **164.0 s**, its chunks past 66,240 positions 627-668 ms (`1798234776`, 2026-12-25, [log](performance-log.md#muse-glimmer-15-at-256k-with-streamed-weights-and-the-faster-attention-and-30-minutes-of-its-server-2026-12-25-cards-0-and-1)) | global attention: 5.34 ms an op over 66,240 keys |
+| **Muse Glimmer 1.5** (30B), two cards, tensor parallel, *P*, four sequences, 8,192 positions | a step of four **54.05 ms** (74.0 tokens/s together), a chunk of 960 **277.6 ms** (`1798362647`, `1798363562`, 2026-12-27, [log](performance-log.md#a-chunks-parts-cross-between-the-cards-in-bfp8-2026-12-27-cards-0-and-1)), the step `1798122222`, 2026-12-24 | step at 53% of the weights' floor, chunk at 24% of the products' |
+| the same, guessing eight tokens a pass (`tt-serve`'s default) | a round of four users **68.0 ms**, 3.78 tokens each over eight greedy replies, 2.3-2.4 in prose: **18 ms a token a user**, ~30 in prose (`1798462886`, 2026-12-28, [log](performance-log.md#block-float-tiles-without-header-or-padding-2026-12-28-cards-0-and-1)); at 262,144 positions, every slot full, **98.7 ms**, a prompt of 261,866 tokens **132.3 s** (`1798403523`, 2026-12-27, [log](performance-log.md#equal-lists-are-stored-once-and-muse-glimmer-attends-to-half-its-cache-2026-12-27-cards-0-and-1)) | a round at 46% of its reads' floor (15.3 GB a card at 487 GB/s, 31.4 ms); a round with every slot sampled (top-k 64, top-p 0.95) **69.3 ms**, 3.36 tokens each (`1798473536`, [log](performance-log.md#a-sampled-round-reads-short-lists-not-every-logit-2026-12-28-cards-0-and-1)); its reads and its other work run almost one after the other ([plan](../plans/glimmer-read-overlap.md)) |
+| without guesses at 262,144 positions | a step, every slot full, 73.90 ms; a prompt of 262,377 tokens **164.0 s**, its chunks past 66,240 positions 627-668 ms (`1798234776`, 2026-12-25, [log](performance-log.md#muse-glimmer-15-at-256k-with-streamed-weights-and-the-faster-attention-and-30-minutes-of-its-server-2026-12-25-cards-0-and-1)) | global attention: 5.34 ms an op over 66,240 keys |
+| the same, a server's start at 262,144 positions | ready in **43 s** from saved traces (`TT_TRACE_SNAPSHOTS=1`, 2026-12-26, [log](performance-log.md#two-servers-starts-from-saved-traces-weights-packed-by-the-strip-2026-12-26-cards-0-and-1)), 803 s with empty caches | packing the weights: about 28 s |
 | **Inkling 2 Mini**, two cards, tensor parallel, *P*, BFP8 experts | prefill of 8,192 tokens **42.34 s** in 128-row chunks, decode **55.66 ms** (`1797714040`, 2026-12-19, [log](performance-log.md#inkling-2-mini-flash-attention-at-any-block-count-kept-2026-12-19-cards-0-and-1)); 1,016 tokens 6.59 s (`1797643352`) | a sliding layer 29.7 ms and a full one 63.3 a 512-row chunk; the position bias is the largest removable part |
 | the same on one card, BFP4 experts | decode about **55.0 ms** (`1797293679`-`1797294220`, 2026-12-15, [log](performance-log.md#inkling-2-mini-slice-6-narrow-weights-laid-by-column-on-their-own-channels-kept-2026-12-15-cards-0-and-1)); 56-token prefill 1,989 ms | op count |
 | **SmolLM2-1.7B** decode, batch 1, one card, *P* | **7.54-7.58 ms** after 32 tokens (`1795982513`, `1795982895`, 2026-11-29); 8.85 after 256; 18.89 after 2,000 and 38.67 after 7,992 (`1794506197`, `1794507634`, 2026-11-12) | small ops and barriers; at length, attention over the cache |
@@ -63,7 +65,7 @@ reference contract. A row without a letter does no model arithmetic.
 | **SmolLM2-135M** decode, one card, *R* | 6.92 / 7.47 / 8.14 ms after 32 / 128 / 256 tokens (`1793059270`, 2026-10-27) | |
 
 Qwen4's quality against HuggingFace, 128 teacher-forced positions: top-1 95.31%, top-5 100%, PCC 0.9918 by rounds
-(`1798129833`). Glimmer: top-1 99.14%, top-5 100%, PCC 0.99977 (`1798121179`). Inkling BFP8: top-1 99.22%, top-5 100%
+(`1798129833`). Glimmer, 116 positions: top-1 100%, top-5 100%, PCC 0.99969 (`1798363889`). Inkling BFP8: top-1 99.22%, top-5 100%
 (`1796083701`). SmolLM2-1.7B: top-1 98.28%, PCC 0.99976 (`1794506203`).
 
 ### Vision models and training
@@ -91,10 +93,11 @@ Qwen4's quality against HuggingFace, 128 teacher-forced positions: top-1 95.31%,
 | GDDR reads and writes together, 120 tiles | 403 GB/s | 79% |
 | Ethernet wire, one link | 48-51 GB/s | ~97% |
 | Both links streaming | 27.0 GB/s | 27% |
+| A large exchange between two cards, traced, 12.8 MB each way | **33.5 GB/s** each way (`1798312972`, 2026-12-26, [log](performance-log.md#a-link-has-four-transfers-under-way-2026-12-26-cards-0-and-1)) | 67% of the wire |
 | An Ethernet hop, Tensix L1 to Tensix L1, 4 / 16 / 64 KiB | **1.48 / 2.04 / 4.24 us** (`1795967565`, 2026-11-29, [log](performance-log.md#f2-an-ethernet-hop-and-a-two-card-exchange-device-driven-2026-11-29-cards-0-and-1)) | |
 | Striped over both links, 8 / 32 / 128 KiB | 1.60 / 2.16 / 4.43 us (the same run) | |
 | A two-card exchange, 4 / 8 / 16 / 64 KiB a half | 2.66 / 2.84 / 3.22 / 5.41 us (the same run) | |
-| `Mesh::exchange` in a trace, `[1, 32]` / `[1, 512]` F32 tiles | 3.12 / 7.70 us (`1795971805`, 2026-11-29) | |
+| `Mesh::exchange` in a trace, `[1, 32]` / `[1, 512]` / `[1, 2048]` F32 tiles | 3.95 / 9.02 / 17.36 us (`1798312976`, 2026-12-26) | |
 | E1 strided pieces of 32 or 64 B | ~430 ns a piece (`1795995944`, 2026-11-30) | |
 
 ### Movers, kernels and ops
@@ -105,7 +108,7 @@ Qwen4's quality against HuggingFace, 128 teacher-forced positions: top-1 95.31%,
 | A plain GDDR read in a list, B's cycles, alone on an idle card | **194** (`1797805396`, 2026-12-20, profile image) |
 | An L1 move, alone | 268 cycles (`1797916503`, 2026-12-22, profile image) |
 | Inside a Qwen4 1,024-row chunk on 120 units, cycles | GDDR read ~216, copy's check ~247, 64-byte row-select read ~226 (memory-bound), gathered tile ~320, other record moves ~385, waiting for room ~201 a read (`1797911835`, 2026-12-22) |
-| A `GATHER` tile read, 2,112-byte tiles, one tile | 214 cycles (`1795909023`, 2026-11-28, profile image) |
+| A `GATHER` tile read, 2,112-byte tiles, one tile | 201 cycles, 191 with 64 reads in flight (`1798377199`, 2026-12-27, profile image) |
 | An empty kernel, B to T0-T2 to B | 566 cycles (0.42 us) |
 | A credit between two units, 64 B page | 1.81 us; a two-unit barrier 2.59 (`1793200301`, 2026-10-28) |
 | A replay's start and sync, 120 units | issue 100.4 us, sync 121.6 (`1795980527`, 2026-11-29) |
@@ -184,8 +187,8 @@ Derived, not measured:
 | HiFi3 (3) | 1.84 | 221.2 | 202.8 |
 | HiFi4 (4) | 1.38 | 165.9 | 152.1 |
 
-**Unresolved:** tt-metal publishes 168.55 TFLOPS at HiFi4 on 110 tiles, above this table's 152.1. Until a probe times
-`MVMUL` a phase on the card, the per-phase rows are a model.
+tt-metal's best measured products reach ~94% of these rows at HiFi4: 142.42 TFLOPS on 110 tiles, and 168.55 on a grid of 13x10
+(130 tiles, 179.7 by this table). No probe here has timed `MVMUL` a phase on the card.
 
 **What binds `[2048,2048] @ [2048,16384]`** (BF16 HiFi2 / BF16 x BFP8 LoFi, TFLOPS):
 

@@ -4,7 +4,9 @@ Which attention forms exist, when each runs, how the key/value cache is laid out
 to a long or a sparse context.
 
 Code: `burn_tt::ops::module::attention` (Burn's operation), `burn_tt::attention_*` (forms a model calls by name),
-`tt-kernels/src/{attention,attention_bounded,chosen_attention,softmax,block_cache}.rs` (the card's ops),
+`tt-kernels/src/{attention,attention_bounded,chosen_attention,softmax,block_cache}.rs` (the card's ops; the first two
+with a folder of parts each: `attention/{plan,kernels,rows,partials,online}.rs`,
+`attention_bounded/{shape,exp,roles,share,merge}.rs`),
 `tt_models::{kv_cache, attention_sinks, chosen_keys}` (what models use). The contracts are
 [ADR 0006](../adr/0006-two-numeric-contracts-reference-and-performance.md) and
 [ADR 0008](../adr/0008-the-performance-contract-is-held-to-the-base-model-not-to-bits.md).
@@ -52,6 +54,8 @@ composition's, hence the performance contract.
 maximum is needed: blocks add up in any order. There is no running maximum, so it splits freely over units. **The
 caller answers for the bound**, and for every row seeing at least one key. A masked key is a bias of `BOUNDED_MASKED`
 before the scale, which needs a scale of at least 1/4. Ask `attention_bounded_on` before making the biases.
+Where every block of keys has a unit to itself, blocks are no longer than leaves the next product room to read its first
+chunk of weights ([matmul.md](matmul.md), "Prefetch").
 
 **Biases and sinks** (`tt_models::attention_sinks`). `attention_sinks_by_length` attends up to 512 positions as one
 softmax and cuts longer keys in blocks of 256 (`FLASH_BLOCK`), or the largest power of two that divides the length. A
@@ -83,8 +87,8 @@ let v_cache = write.write(v_cache, new_v);
 let y = attention(q, write.attended(k_cache.clone()), write.attended(v_cache.clone()), Some(write.later()), ..);
 ```
 
-- **A write costs its own rows**, not the cache's length: it is a `scatter_nd` with `Assign` at the rows of its
-  positions.
+- **A write costs its own rows**, not the cache's length: it is a `burn_tt::write_rows` at the rows of its
+  positions: a `scatter_nd` with `Assign` whose caller promises that no row is named twice, so that the units share it.
 - **What attention reads follows `len`.** Positions after the query are masked; a masked position adds an exact zero,
   so the result is that of a cache cut at the query. Rows past what a step attends to are never read before a step
   overwrites them, so a chunk's padding needs no mask of its own. A position at or past `len` does not see itself:

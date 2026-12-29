@@ -1,0 +1,6 @@
+# Where Clippy asks whether a shape is right (`.agents/skills/rust-code-quality/SKILL.md`, "Structural Guidance"). An
+# `allow` with its reason is a fine answer. The firmware workspace reads this file too.
+too-many-arguments-threshold = 7
+enum-variant-size-threshold = 200
+# Takes effect where `clippy::too_many_lines` is turned on, which no build does yet.
+too-many-lines-threshold = 120

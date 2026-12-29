@@ -5,6 +5,7 @@ status: "accepted; default amended by ADR 0006"
 affected_paths:
   - "docs/learnings/dataflow-compiler.md"
   - "crates/tt-kernels/src/matmul.rs"
+  - "crates/tt-kernels/src/matmul/pair_order.rs"
   - "crates/burn-tt/src/matmul_mode.rs"
   - "crates/tt-isa/src/dataflow.rs"
   - "crates/tt-firmware/src/dataflow.rs"

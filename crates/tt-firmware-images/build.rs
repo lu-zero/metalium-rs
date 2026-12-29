@@ -107,6 +107,7 @@ fn main() {
 
     let objcopy = tool("llvm-objcopy");
     let objdump = tool("llvm-objdump");
+    check_the_gate(&objcopy, &objdump);
 
     let binaries = BINARIES
         .iter()
@@ -209,9 +210,10 @@ fn tool(name: &str) -> PathBuf {
     path
 }
 
-/// Assert the image contains nothing Blackhole cannot execute.
+/// Assert the image contains nothing Blackhole cannot execute, and nothing that
+/// would stop a core ([`forbidden_reason`]).
 ///
-/// This is a correctness gate, not hygiene. Each of these is a documented gap in
+/// This is a correctness gate, not hygiene. Most of these are documented gaps in
 /// the baby RISC-V implementation, and executing an unimplemented instruction is
 /// `UndefinedBehavior` — which, per the glossary, includes possible physical
 /// damage. There is no illegal-instruction trap to fall back on.
@@ -226,25 +228,25 @@ fn check_instruction_set(objdump: &Path, elf: &Path, name: &str) {
     } else {
         Vec::new()
     };
+    let judge = |range| {
+        judge(&disassemble(objdump, elf, name, range), name).unwrap_or_else(|why| panic!("{why}"))
+    };
     let mut checked = 0usize;
     if blocks.is_empty() {
         assert!(
             name != TTINSN_IMAGE,
             "`{name}` has no `.ttinsn` words: the experiment image is the one image that must"
         );
-        checked += judge(&disassemble(objdump, elf, name, None), name);
+        checked += judge(None);
     } else {
         let mut from = 0u64;
         for &(lo, hi) in &blocks {
             if from < lo {
-                checked += judge(&disassemble(objdump, elf, name, Some((from, lo))), name);
+                checked += judge(Some((from, lo)));
             }
             from = hi;
         }
-        checked += judge(
-            &disassemble(objdump, elf, name, Some((from, u32::MAX as u64 + 1))),
-            name,
-        );
+        checked += judge(Some((from, u32::MAX as u64 + 1)));
     }
 
     // A parser that matches nothing passes everything. This check exists because
@@ -255,6 +257,45 @@ fn check_instruction_set(objdump: &Path, elf: &Path, name: &str) {
         "the instruction-set check only recognised {checked} instructions in `{name}`, \
          which means it is not actually reading the disassembly"
     );
+}
+
+/// Assert that the gate refuses what stops or traps a core, on the instructions' own encodings
+/// disassembled as an image is: a mnemonic matched under a name `llvm-objdump` does not print would
+/// refuse nothing, and no image contains one of these to show it.
+fn check_the_gate(objcopy: &Path, objdump: &Path) {
+    const NOP: u32 = 0x0000_0013;
+    const REFUSED: [(&str, u32); 3] = [
+        ("ebreak", 0x0010_0073),
+        ("ecall", 0x0000_0073),
+        ("unimp", 0xC000_1073),
+    ];
+    let judged = |name: &str, word: u32| {
+        let name = format!("gate_{name}");
+        let (raw, elf) = (
+            out_dir_file(&format!("{name}.bin")),
+            out_dir_file(&format!("{name}.o")),
+        );
+        let bytes: Vec<u8> = [NOP, word].iter().flat_map(|w| w.to_le_bytes()).collect();
+        std::fs::write(&raw, bytes).expect("could not write the gate's own check");
+        let status = Command::new(objcopy)
+            .args(["-I", "binary", "-O", "elf32-littleriscv"])
+            .arg("--rename-section=.data=.text,code")
+            .arg(&raw)
+            .arg(&elf)
+            .status()
+            .expect("could not run llvm-objcopy");
+        assert!(status.success(), "objcopy failed for {name}");
+        judge(&disassemble(objdump, &elf, &name, None), &name)
+    };
+    // Without this one, a gate that refused everything would pass.
+    assert_eq!(judged("nop", NOP), Ok(2), "the gate refuses a `nop`");
+    for (mnemonic, word) in REFUSED {
+        let refusal = judged(mnemonic, word);
+        assert!(
+            matches!(&refusal, Err(why) if why.contains(&format!("contains `{mnemonic}`"))),
+            "the instruction gate does not refuse `{mnemonic}` ({word:#010x}): {refusal:?}"
+        );
+    }
 }
 
 /// The disassembly of `elf`, or of `range` of it.
@@ -275,8 +316,9 @@ fn disassemble(objdump: &Path, elf: &Path, name: &str, range: Option<(u64, u64)>
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// Judge every instruction line of `text`, and say how many there were.
-fn judge(text: &str, name: &str) -> usize {
+/// Judge every instruction line of `text`, and say how many there were, or why the first one
+/// refused is.
+fn judge(text: &str, name: &str) -> Result<usize, String> {
     let mut checked = 0usize;
     for line in text.lines() {
         // Instruction lines are "<hex address>:<whitespace><mnemonic><whitespace><operands>".
@@ -304,20 +346,20 @@ fn judge(text: &str, name: &str) -> usize {
                 ".word" | ".byte" | ".half" | ".short" | ".2byte" | ".4byte"
             )
         }) {
-            panic!(
+            return Err(format!(
                 "firmware `{name}` has data in a code section, which the gate cannot \
                  judge: the disassembler prints undecodable words as `.word`\n  in:{line}"
-            );
+            ));
         }
         let operands = rest.trim().strip_prefix(mnemonic).unwrap_or("").trim();
         if let Some(why) = forbidden_reason(mnemonic).or_else(|| fence_reason(mnemonic, operands)) {
-            panic!(
-                "firmware `{name}` contains `{mnemonic}`, which Blackhole does not \
-                 implement: {why}\n  in:{line}"
-            );
+            return Err(format!(
+                "firmware `{name}` contains `{mnemonic}`, which must not run on Blackhole: \
+                 {why}\n  in:{line}"
+            ));
         }
     }
-    checked
+    Ok(checked)
 }
 
 /// The runs of `.ttinsn` words in the experiment image (`ttinsn-experiment`), as
@@ -467,10 +509,12 @@ fn fence_reason(mnemonic: &str, operands: &str) -> Option<&'static str> {
 
 /// Why this mnemonic must not appear in a firmware image, if it must not.
 ///
-/// Each is a documented gap in the baby RISC-V implementation, and executing an
+/// Most are documented gaps in the baby RISC-V implementation, and executing an
 /// unimplemented instruction is `UndefinedBehavior` — which per `Glossary.md`
 /// includes possible physical damage. There is no illegal-instruction trap to
-/// fall back on, so this is a correctness gate rather than hygiene.
+/// fall back on, so this is a correctness gate rather than hygiene. The rest are
+/// the ones a compiler or a hand reaches for to stop a program, which here either
+/// hang the core or do nothing.
 fn forbidden_reason(mnemonic: &str) -> Option<&'static str> {
     // Strip the ordering suffixes AMOs may carry, so `lr.w.aq` is caught too.
     let base = mnemonic.trim_end_matches(".aq").trim_end_matches(".rl");
@@ -496,6 +540,26 @@ fn forbidden_reason(mnemonic: &str) -> Option<&'static str> {
     }
     if base.starts_with("lr.") || base.starts_with("sc.") {
         return Some("Zalrsc is not implemented; there is no load-reserved/store-conditional");
+    }
+    match mnemonic {
+        "ebreak" => {
+            return Some(
+                "it pauses the core until a debugger resumes it (`DebugInterface.md`), which the \
+                 host cannot tell from a hang. Report a code with `tt_firmware::fail`, which spins",
+            )
+        }
+        "ecall" => return Some(
+            "there is nothing to call: no trap is taken, and Blackhole runs on past it as past \
+                 a `nop` (`DebugInterface.md`). Report a code with `tt_firmware::fail`",
+        ),
+        "unimp" => {
+            return Some(
+                "it is the compiler's trap (`core::intrinsics::abort`, a path LLVM took for \
+                 unreachable), and there is no illegal-instruction trap here to stop the core. \
+                 Find the path that reaches it and end it with `tt_firmware::fail`",
+            )
+        }
+        _ => {}
     }
     // Every F-extension instruction, `fence` and `fence.i` aside (the latter
     // refused above): the baby cores move data and push instructions, and do

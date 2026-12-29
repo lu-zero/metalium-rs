@@ -1,4 +1,4 @@
-//! `gather` in host work linear in its table and indices (`burn_tt::ops::gather_flat`;
+//! `gather` in host work linear in its table and indices (`burn_tt::ops::gather_scatter::gather_flat`;
 //! before it a sampled token on Inkling 2 Mini spent 95% of its 27 s staging
 //! gathers on the host: the staged path builds `outputs x shape[dim]` addresses).
 //!
