@@ -375,6 +375,8 @@ impl ProfileReport {
 
 #[cfg(test)]
 mod tests {
+    use tt_isa::dm::op;
+
     use super::super::entries::Core;
     use super::super::*;
     use super::*;

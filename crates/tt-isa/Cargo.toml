@@ -12,3 +12,6 @@ description = "Blackhole ISA: instruction encoders, register maps, coordinate sp
 profile = []
 
 [dependencies]
+
+[lints]
+workspace = true

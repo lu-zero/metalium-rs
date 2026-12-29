@@ -6,6 +6,7 @@
 //! - **The same values:** a session that uploaded the same weights and was given the snapshot replays both
 //!   traces, in turn and on new inputs, bit for bit as the session that captured them, and as an op-by-op
 //!   pass of its own. By the card's DMA and through the BAR alike.
+//!   The second reads some of its lists from the first's region.
 //! - **The same session:** a snapshot of it is the one it was given, byte for byte.
 //! - **Of the values alone:** what lies around a weight's values in its tiles' slots, which no upload writes, may
 //!   differ.
@@ -20,6 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tt_device::tlb::WindowKind;
 use tt_kernels::codec::{Reader, Writer};
 use tt_kernels::kind;
+use tt_kernels::lease::Restored;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, Snapshot, TileChoice};
 use tt_kernels::tensor::{DramTensor, Eltwise, Placement};
@@ -56,6 +58,9 @@ fn with_tiles(count: usize, test: impl FnOnce(&mut Session<Transport<'_>>)) {
         session
             .enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
+        // The simulator's blocks on the card too: what a card measures as fastest makes lists too short
+        // to be shared.
+        session.set_block_stream(tt_kernels::tensor::BlockStream::Auto);
         test(&mut session);
     })
     .unwrap();
@@ -80,7 +85,7 @@ const CONSTANT: f32 = 0.372_914;
 
 /// The input and two weights.
 fn weights(s: &mut S, order: [usize; 3]) -> [DramTensor; 3] {
-    let shapes = [[64, 96], [96, 128], [128, 64]];
+    let shapes = [[64, 1024], [1024, 512], [512, 64]];
     let mut out = [None, None, None];
     for i in order {
         let [r, c] = shapes[i];
@@ -159,7 +164,7 @@ fn bits(s: &mut S, t: &DramTensor) -> Vec<u32> {
 fn replayed(s: &mut S, x: &DramTensor, traces: &[(TraceId, DramTensor); 2]) -> Vec<Vec<u32>> {
     let mut out = Vec::new();
     for seed in [31, 32] {
-        s.write(x, &values(seed, 64 * 96)).unwrap();
+        s.write(x, &values(seed, 64 * 1024)).unwrap();
         for (id, y) in traces {
             s.replay(*id).unwrap();
             out.push(bits(s, y));
@@ -185,7 +190,7 @@ fn built() -> Left {
     with_tiles(4, |s| {
         let w = weights(s, [0, 1, 2]);
         let start = s.snapshot_state(&places(&w)).unwrap();
-        let row = s.upload(&[CONSTANT; 128], 1, 128).unwrap();
+        let row = s.upload(&[CONSTANT; 512], 1, 512).unwrap();
         let traces = [false, true].map(|twice| {
             s.begin_trace().unwrap();
             let y = forward(s, &w, &row, twice);
@@ -219,13 +224,12 @@ fn built() -> Left {
     }
 }
 
-/// The traces `left` names, on `s`.
-fn named(s: &mut S, left: &Left) -> [(TraceId, DramTensor); 2] {
-    let of = s.dram_channels().unwrap();
+/// The traces `left` names, their outputs held as `of` holds the rest of the snapshot.
+fn named(of: &Restored, left: &Left) -> [(TraceId, DramTensor); 2] {
     let mut r = Reader(&left.traces);
     [0, 1].map(|_| {
         let id = TraceId::from_raw(r.u64().unwrap());
-        (id, DramTensor::read_from(&mut r, &of).unwrap())
+        (id, DramTensor::read_from(&mut r, of).unwrap())
     })
 }
 
@@ -239,14 +243,18 @@ fn traces_put_back_in_another_process_replay_as_where_they_were_captured() {
             let w = weights(s, [0, 1, 2]);
             leave_in_slots(s, &w);
             let (state, contents) = (&left.snapshot.state, &left.snapshot.contents);
-            s.put_snapshot(&left.start, &places(&w), state, contents)
+            let of = s
+                .put_snapshot(&left.start, &places(&w), state, contents)
                 .unwrap();
             let again = s.take_snapshot(&left.start).unwrap();
             assert!(again == left.snapshot, "the same session, DMA {dma}");
-            let traces = named(s, &left);
+            let traces = named(&of, &left);
+            let second = s.trace_footprint(traces[1].0).unwrap();
+            let borrowed = second.iter().flatten().map(|u| u.borrowed_regions);
+            assert!(borrowed.sum::<u32>() > 0, "it reads lists of the first");
             assert_eq!(replayed(s, &w[0], &traces), left.outputs, "DMA {dma}");
             // Its own ops find room and programs beside them, and give what the traces do.
-            let row = s.upload(&[CONSTANT; 128], 1, 128).unwrap();
+            let row = s.upload(&[CONSTANT; 512], 1, 512).unwrap();
             for (twice, want) in [false, true].into_iter().zip(&left.outputs[2..]) {
                 let y = forward(s, &w, &row, twice);
                 assert_eq!(&bits(s, &y), want, "op by op");
@@ -273,12 +281,13 @@ fn a_replay_reads_the_contents_the_snapshot_brought() {
         word.copy_from_slice(&new);
         altered += 1;
     }
-    assert!(altered >= 128, "{altered} words of the constant");
+    assert!(altered >= 512, "{altered} words of the constant");
     with_tiles(4, |s| {
         let w = weights(s, [0, 1, 2]);
-        s.put_snapshot(&left.start, &places(&w), &left.snapshot.state, &contents)
+        let of = s
+            .put_snapshot(&left.start, &places(&w), &left.snapshot.state, &contents)
             .unwrap();
-        let traces = named(s, &left);
+        let traces = named(&of, &left);
         let got = replayed(s, &w[0], &traces);
         assert!(got.iter().zip(&left.outputs).all(|(a, b)| a != b));
     });
@@ -303,7 +312,7 @@ fn a_snapshot_is_refused_where_the_card_is_not_as_it_was() {
     // Other values in a weight, every tensor at its place.
     with_tiles(4, |s| {
         let w = weights(s, [0, 1, 2]);
-        s.write(&w[1], &values(99, 96 * 128)).unwrap();
+        s.write(&w[1], &values(99, 1024 * 512)).unwrap();
         let refused = s.put_snapshot(&left.start, &places(&w), state, contents);
         let why = refused.unwrap_err().to_string();
         assert!(why.contains("not what was there"), "{why}");
@@ -318,9 +327,10 @@ fn a_snapshot_is_refused_where_the_card_is_not_as_it_was() {
         }
         // As it was: the whole one is still taken.
         assert_eq!(s.snapshot_state(&places(&w)).unwrap(), left.start);
-        s.put_snapshot(&left.start, &places(&w), state, contents)
+        let of = s
+            .put_snapshot(&left.start, &places(&w), state, contents)
             .unwrap();
-        let traces = named(s, &left);
+        let traces = named(&of, &left);
         assert_eq!(replayed(s, &w[0], &traces), left.outputs);
     });
 }

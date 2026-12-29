@@ -156,7 +156,7 @@ Reopen one only with a concrete consumer and an independent Blackhole gate.
 | Multicast writes | `tt_isa::noc::multicast`; `op::WRITE_L1_MCAST` on NC | step115, step274 |
 | Atomics (21 forms) | `tt_isa::noc::atomic`; barriers and credits use the increment | step33, step116, step242 |
 | Completion by polling | NIU counters. The return-to-zero source bit stays set until cleared, and a multicast sets it at its *first* acknowledgement, so it does not signal a multicast's completion | step117 |
-| Request initiators that keep their registers | `dm::READ_FAST`, `DataMover::set_read_fast`, opt-in | step118 |
+| Request initiators that keep their registers | The read-loop probe (`noc::issue_read`); not the mover, where it saved 3-4% an entry | step118 |
 | Debug timestamper | `tt_device::trace`, `tt_kernels::profile`; the profile mode | step23, silicon only |
 | Performance counters | `tt_isa::perf` | step403, step405, `probe_counters` |
 | Hardware PRNG | `tt_kernels::prng`: seeded by a RISC-V store, a fence and a settling delay. A `WRCFG` to the seed register does not restart the stream | step91, step140 to step142 |
@@ -214,7 +214,7 @@ of the dataflow compiler) name their document beside them.
 | X4a, X4b, X4c | The mover's list queue; barriers by NoC atomics; batching | `tt_isa::dm`, `tt_kernels::session` (step33, step34) |
 | X4d, X4e | Traces; optimizing a captured graph | `tt_kernels::trace`, `tt_kernels::graph` (step39) |
 | X5 | Recovery of a wedged tile (`RunError::Wedged` if it fails: reset the board) | `session::unwedge_tile` (step41) |
-| X6 | The mover's fast NIU path | `dm::READ_FAST` (step118) |
+| X6 | Reads through an initiator that keeps its registers | `noc::issue_read`, the read-loop probe's (step118) |
 | X7 | Host transfers by DMA; fences for posted host writes | `Session` (step57), `Device::write_fenced` (step119) |
 | X8 | Block repeats in the role runner | `mailbox::loops`, `tt_kernels::code` |
 | P1, P2 | Rank-N tensors and batched products; blocking a matmul over `K` | step35, step60; step68 |

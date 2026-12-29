@@ -25,8 +25,12 @@ path = "src/main.rs"
 [dependencies]
 burn.workspace = true
 burn-tt.workspace = true
+# What a card's GDDR holds.
+tt-isa.workspace = true
+# Whether another process holds a card, before one is opened.
+tt-kmd.workspace = true
 # The models and their traced generator. tt-models is dev-only (`xtask/src/ship.rs`), so this crate
-# is too, though nothing here or in tt-models' library reaches Flex.
+# is too, though neither it nor tt-models without its `oracle` feature depends on Flex.
 tt-models.workspace = true
 
 # Text: Hugging Face's tokenizer (`tokenizer.json`), pure-Rust regexes; chat templates are Jinja.
@@ -35,13 +39,13 @@ minijinja = { version = "2", features = ["loop_controls", "json", "preserve_orde
 minijinja-contrib = { version = "2", features = ["pycompat"] }
 
 # HTTP: OpenAI's JSON over axum, server-sent events for streams.
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "process", "signal", "time", "io-util"] }
-tower = { version = "0.5", default-features = false, features = ["util"] }
+axum.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "process", "signal", "time", "io-util"] }
+tower.workspace = true
 tokio-stream = { version = "0.1", default-features = false, features = ["sync"] }
 serde = { workspace = true, features = ["std"] }
 # Maps in their written order, as Python's `json.dumps` writes a template's `tojson`.
-serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
 
 # What a reply may say next, by the schemas of its tools (`grammar`).
 llguidance = { version = "1.11", default-features = false, features = ["lark", "referencing", "ahash"] }
@@ -51,6 +55,10 @@ toktrie_hf_tokenizers = { version = "1.11", default-features = false }
 hyper = { version = "1", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 
+# What it says as it runs, on standard error (`log`).
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "fmt"] }
+
 # The server's options from a file (`service::arguments`).
 toml = "1.1"
 
@@ -58,5 +66,8 @@ toml = "1.1"
 base64 = "0.22"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["test-util"] }
-http-body-util = "0.1"
+tokio = { workspace = true, features = ["test-util"] }
+http-body-util.workspace = true
+
+[lints]
+workspace = true

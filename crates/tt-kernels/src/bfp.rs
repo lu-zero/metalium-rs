@@ -38,8 +38,7 @@ impl BfpFormat {
         TileImage::new(datapath::tile_descriptor(), self.l1_format())
             .expect("fixed BFP tile layout")
     }
-    /// Includes header, exponent section, packed datums and 64-byte alignment
-    /// ([`TileFormat::slot_bytes`]).
+    /// The exponent section and the packed datums, no header ([`TileFormat::slot_bytes`]).
     pub const fn slot_bytes(self) -> u64 {
         TileFormat::new(self.l1_format()).slot_bytes()
     }
@@ -193,7 +192,13 @@ fn roles(layout: &kernel::Layout, format: BfpFormat, compress: bool) -> [Vec<Ins
     pack.extend(sync::take(s.computed, Before::PACKER));
     pack.push(backend::wait_for_packer(Before::CONFIG).unwrap());
     let mut words = ConfigWords::new();
-    datapath::pack_config(&mut words, layout.out_at + TILE_DATA);
+    // Expanded, FP32; compressed, `format`'s.
+    let out = if compress {
+        TileFormat::new(format.l1_format())
+    } else {
+        TileFormat::FP32
+    };
+    datapath::pack_config(&mut words, layout.out_at + out.data_offset());
     words.set(alu::ALU_ROUNDING_MODE_Packer_srnd_en, 0).unwrap();
     if compress {
         words
@@ -239,6 +244,7 @@ pub(crate) fn compress(
     let layout = kernel::plan_layout(1, kernel::Operands::Unary)
         .map_err(|e| TensorError::Shape(e.to_string()))?;
     let roles = Arc::new(roles(&layout, format, true));
+    let stored = TileFormat::new(format.l1_format());
     let out = BfpTensor {
         rows: input.rows,
         cols: input.cols,
@@ -264,9 +270,9 @@ pub(crate) fn compress(
                     entries: vec![transfer(
                         out.slot(t),
                         false,
-                        TILE_DATA,
-                        layout.out_at + TILE_DATA,
-                        (format.tile_image().total_bytes() - TILE_DATA as usize) as u32,
+                        stored.data_offset(),
+                        layout.out_at + stored.data_offset(),
+                        stored.data_bytes() as u32,
                     )],
                 },
             ]
@@ -281,7 +287,8 @@ pub(crate) fn expand(alloc: &mut DramAlloc, input: &BfpTensor) -> Result<Work> {
     let layout = kernel::plan_layout(1, kernel::Operands::Binary)
         .map_err(|e| TensorError::Shape(e.to_string()))?;
     let scratch = layout.b_at.expect("declared exponent and datum scratch");
-    let exponents = scratch + 16;
+    let values = TileFormat::new(input.format.l1_format()).data_offset();
+    let exponents = scratch + values;
     let roles = Arc::new(roles(&layout, input.format, false));
     let out = DramTensor::alloc(alloc, input.rows, input.cols)?;
     let chunk_bytes = 128 * input.format.l1_format().datum_bits() / 8;
@@ -289,11 +296,12 @@ pub(crate) fn expand(alloc: &mut DramAlloc, input: &BfpTensor) -> Result<Work> {
     for t in 0..input.tile_count() {
         let mut job = vec![Step::List {
             what: "BFP exponent gather",
-            entries: vec![transfer(input.slot(t), true, TILE_DATA, exponents, 64)],
+            entries: vec![transfer(input.slot(t), true, values, exponents, 64)],
         }];
         for chunk in 0..8u64 {
-            let offset =
-                input.format.tile_image().datums_offset() as u64 + chunk * chunk_bytes as u64;
+            let offset = values
+                + input.format.tile_image().exponent_section_bytes() as u64
+                + chunk * chunk_bytes as u64;
             // NoC reads require congruent GDDR/L1 low six address bits.
             // Read into declared scratch, then byte-preserving halfword copy
             // to the compact unpack image. Exponents remain live at +16..80.

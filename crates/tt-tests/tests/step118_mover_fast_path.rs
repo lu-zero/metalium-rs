@@ -1,6 +1,8 @@
 //! X6: NIU request-initiator register persistence, the premise of a
-//! `noc_async_read_set_state` / `noc_async_read_with_state` fast path in the
-//! mover.
+//! `noc_async_read_set_state` / `noc_async_read_with_state` read, which writes only
+//! the registers that change. The read-loop probe's fast mode issues reads this way
+//! (`noc::issue_read`); the mover does not: there it saved 3-4% an entry
+//! (`docs/learnings/failed-approaches.md`).
 //!
 //! What the pinned page says (`BlackholeA0/NoC/MemoryMap.md`, "NIU Request
 //! Initiators" and `NOC_CMD_CTRL`):
@@ -20,11 +22,10 @@
 //!
 //! The page therefore does not contradict persistence, and says outright that
 //! the address and coordinate words keep their values. It says nothing about
-//! `NOC_CTRL`'s reserved bits after an issue, so a fast path must not rely on
+//! `NOC_CTRL`'s reserved bits after an issue, so such a read must not rely on
 //! `NOC_CTRL` reading back as written.
 //!
-//! This file gates the premise on ttsim and holds the silicon-only arm; the
-//! mover's fast path gates follow in the same file.
+//! This file gates the premise on ttsim and on silicon.
 
 mod noc_support;
 
@@ -214,240 +215,6 @@ fn a_request_in_the_model_writes_only_what_changed() {
     assert_eq!(diff(&r0, &r3), RET_LO | LEN_BE);
 }
 
-// ---------------------------------------------------------------------------
-// The mover's fast read path against the slow one.
-// ---------------------------------------------------------------------------
-
-use tt_device::tlb::WindowKind;
-use tt_isa::dm::op;
-use tt_kernels::dm::DataMover;
-
-/// Each channel's pattern, written at `DRAM_AT`, a MiB of it.
-const DRAM_AT: u64 = 64 << 20;
-const CHANNEL_SPAN: usize = 1 << 20;
-/// Destinations: a list's entries are laid out from here, 64-aligned, below the
-/// mover's list ring and mailbox.
-const L1_AT: u32 = 0x2_0000;
-const L1_ROOM: u32 = 0x7_0000;
-
-fn bytes(len: usize, seed: u32) -> Vec<u8> {
-    let mut s = seed | 1;
-    (0..len)
-        .map(|_| {
-            s ^= s << 13;
-            s ^= s >> 17;
-            s ^= s << 5;
-            s as u8
-        })
-        .collect()
-}
-
-/// A list of reads and what each must deliver, from the host's own copy of the
-/// channels (the oracle: not the mover, not the slow path).
-struct Case {
-    name: String,
-    list: Vec<[u32; 8]>,
-    /// `(destination, expected bytes)` per entry.
-    want: Vec<(u32, Vec<u8>)>,
-}
-
-type Chans = [(u32, Vec<u8>)];
-
-/// Entries of the given `lens`, each from channel `chan(i)` through port
-/// `port(i)` at the 64-aligned offset `off(i)`, laid out in L1 from `L1_AT`.
-fn case(
-    name: &str,
-    chans: &Chans,
-    lens: &[u32],
-    chan: &dyn Fn(usize) -> usize,
-    port: &dyn Fn(usize) -> u32,
-    off: &dyn Fn(usize) -> u32,
-) -> Case {
-    let mut list = vec![];
-    let mut want = vec![];
-    let mut at = L1_AT;
-    for (i, &len) in lens.iter().enumerate() {
-        let (index, data) = &chans[chan(i) % chans.len()];
-        let o = off(i) & !63;
-        assert!(
-            (o + len) as usize <= CHANNEL_SPAN && at + len <= L1_AT + L1_ROOM,
-            "{name}: entry {i} does not fit"
-        );
-        list.push([op::READ, *index, port(i), DRAM_AT as u32 + o, at, len, 0, 0]);
-        want.push((at, data[o as usize..(o + len) as usize].to_vec()));
-        at = (at + len + 63) & !63;
-    }
-    Case {
-        name: name.into(),
-        list,
-        want,
-    }
-}
-
-#[allow(clippy::vec_init_then_push)]
-fn cases(chans: &Chans) -> Vec<Case> {
-    let mut rng = 0x1234_5678u32;
-    let mut next = move |n: u32| {
-        rng ^= rng << 13;
-        rng ^= rng >> 17;
-        rng ^= rng << 5;
-        rng % n
-    };
-    let mut out = vec![];
-    // One size on one channel and port: nothing but the addresses change.
-    out.push(case(
-        "4 KiB, one port",
-        chans,
-        &[4096; 64],
-        &|_| 0,
-        &|_| 0,
-        &|i| i as u32 * 4096,
-    ));
-    out.push(case(
-        "16 KiB, one port",
-        chans,
-        &[16384; 16],
-        &|_| 0,
-        &|_| 0,
-        &|i| i as u32 * 16384,
-    ));
-    // The target coordinate changes every entry, the length never does.
-    out.push(case(
-        "4 KiB, every channel",
-        chans,
-        &[4096; 64],
-        &|i| i,
-        &|_| 0,
-        &|i| i as u32 * 4096,
-    ));
-    out.push(case(
-        "4 KiB, three ports",
-        chans,
-        &[4096; 63],
-        &|_| 1,
-        &|i| i as u32 % 3,
-        &|i| i as u32 * 4096,
-    ));
-    // Many small entries.
-    out.push(case(
-        "64 B x 300",
-        chans,
-        &[64; 300],
-        &|i| i / 7,
-        &|i| i as u32 % 3,
-        &|i| i as u32 * 64,
-    ));
-    let ragged: Vec<u32> = (0..150).map(|i| 64 + (i * 37) % 900).collect();
-    out.push(case(
-        "ragged lengths",
-        chans,
-        &ragged,
-        &|i| i,
-        &|i| i as u32 % 3,
-        &|i| i as u32 * 1024,
-    ));
-    // An entry of more than one NIU request: the length changes inside it
-    // (16384, then the remainder), and again at the next entry.
-    out.push(case(
-        "multi-request entries",
-        chans,
-        &[40_000, 16384, 16385, 65_000, 100],
-        &|i| i,
-        &|_| 2,
-        &|i| i as u32 * 65_536,
-    ));
-    // Random shapes, many entries: channel, port, length and offset all free.
-    for k in 0..4 {
-        let lens: Vec<u32> = (0..180)
-            .map(|_| match next(5) {
-                0 => 64 * (1 + next(8)),
-                1 => 1088,
-                2 => 2048 * (1 + next(2)),
-                3 => 4096,
-                _ => 1 + next(6000),
-            })
-            .collect();
-        let c: Vec<u32> = (0..180).map(|_| next(8)).collect();
-        let p: Vec<u32> = (0..180).map(|_| next(3)).collect();
-        let o: Vec<u32> = (0..180)
-            .map(|_| next(CHANNEL_SPAN as u32 - 70_000))
-            .collect();
-        out.push(case(
-            &format!("random {k}"),
-            chans,
-            &lens,
-            &|i| c[i] as usize,
-            &|i| p[i],
-            &|i| o[i],
-        ));
-    }
-    out
-}
-
-/// Run every case through the mover on both paths -- alternating which comes
-/// first and switching paths between lists on one mover, so the initiator's
-/// state crosses lists and switches -- and compare each delivery with the
-/// oracle. With `corrupt_oracle`, one expected bit is flipped: the oracle's own
-/// negative control.
-fn fast_matches_slow(dev: &mut Dev<'_>, corrupt_oracle: bool) -> Result<(), String> {
-    let w = dev.alloc_window(WindowKind::TwoMib).unwrap();
-    let w4 = dev.alloc_window(WindowKind::FourGib).unwrap();
-    let dram = dev.dram_grid(&w).unwrap();
-    let gate = tt_tests::backend::GATE_TILE;
-    let t = harness::tile(dev, gate.0, gate.1);
-    let mut m = DataMover::start(dev, &w, t, &dram, tt_firmware_images::DM_B.1).unwrap();
-    let chans: Vec<(u32, Vec<u8>)> = dram
-        .channels()
-        .map(|c| {
-            let data = bytes(CHANNEL_SPAN, c.index() as u32 + 11);
-            dev.dram_write(&w4, c.range(DRAM_AT, CHANNEL_SPAN as u64).unwrap(), &data)
-                .unwrap();
-            (c.index() as u32, data)
-        })
-        .collect();
-    let mut result = Ok(());
-    'cases: for (k, c) in cases(&chans).iter().enumerate() {
-        let order = if k % 2 == 0 {
-            [false, true]
-        } else {
-            [true, false]
-        };
-        let mut got: Vec<Vec<u8>> = vec![];
-        for fast in order {
-            dev.write(&w, t, L1_AT as u64, &vec![0xEE; L1_ROOM as usize])
-                .unwrap();
-            m.set_read_fast(dev, &w, fast).unwrap();
-            m.run_list(dev, &w, &c.list).unwrap();
-            let mut back = vec![0u8; L1_ROOM as usize];
-            dev.l1_read(&w, t, L1_AT as u64, &mut back).unwrap();
-            for (e, (at, want)) in c.want.iter().enumerate() {
-                let mut want = want.clone();
-                if corrupt_oracle && e == c.want.len() / 2 {
-                    want[0] ^= 1;
-                }
-                if back[(*at - L1_AT) as usize..][..want.len()] != want[..] {
-                    result = Err(format!(
-                        "{}: entry {e} ({} bytes at {at:#x}) on the {} path is not what the channel holds",
-                        c.name,
-                        want.len(),
-                        if fast { "fast" } else { "slow" }
-                    ));
-                    break 'cases;
-                }
-            }
-            got.push(back);
-        }
-        // The whole destination region, delivered bytes and untouched poison alike.
-        if got[0] != got[1] {
-            result = Err(format!("{}: the paths left different L1", c.name));
-            break;
-        }
-    }
-    m.set_read_fast(dev, &w, false).unwrap();
-    m.stop(dev, &w).unwrap();
-    result
-}
-
 #[cfg(not(feature = "silicon"))]
 mod simulator {
     use super::*;
@@ -498,25 +265,6 @@ mod simulator {
         );
     }
 
-    /// The fast and slow read paths deliver byte-identical L1, equal to what the
-    /// channels hold, over entries of every shape (`cases`), on one mover that
-    /// switches path between lists.
-    #[test]
-    fn simulator_fast_read_path_is_byte_identical_to_the_slow_one() {
-        harness::in_device(|dev| {
-            fast_matches_slow(dev, false).unwrap_or_else(|e| panic!("{e}"));
-        });
-    }
-
-    /// The oracle's own control: an expectation with one flipped bit is caught.
-    #[test]
-    fn the_byte_identity_oracle_rejects_a_flipped_bit() {
-        harness::in_device(|dev| {
-            let e = fast_matches_slow(dev, true).expect_err("a corrupted expectation passed");
-            assert!(e.contains("not what the channel holds"), "{e}");
-        });
-    }
-
     /// The negative control: a second request that does not write its new
     /// destination reads into the first request's, and the oracle says so.
     #[test]
@@ -531,27 +279,17 @@ mod simulator {
     }
 }
 
-/// Silicon: written, NOT run. Risk class: documented (BlackholeA0
-/// `MemoryMap.md`), UNVERIFIED on silicon that the registers keep their values
-/// between requests, **NoC-hang class** (unicast L1 reads from the surviving
-/// neighbour (4, 4), claimed through `harness::tile`, which checks it against the
-/// chip's ARC grid; a request with a stale or half-written register could in
-/// principle address a tile the grid does not have, so the probe reads L1 only
-/// and every address is below 1.5 MiB).
-///
-/// Order: `silicon_x6_minimal_persistence_probe` alone (inside `survives`),
-/// then `silicon_x6_initiator1_persistence_probe`, then the mover gates of this
-/// file. Expected: all four destinations hold the bytes
-/// the changed registers named, and the printed snapshots show every address,
-/// coordinate, tag and length word keeping the value last written (`NOC_CTRL`
-/// excepted). The mutant `silicon_x6_rejects_a_skipped_destination` must fail the
-/// oracle on silicon too.
+/// Silicon: unicast L1 reads from the surviving neighbour (4, 4), claimed through
+/// `harness::tile`, which checks it against the chip's ARC grid; every address is
+/// below 1.5 MiB. All four destinations hold the bytes the changed registers named,
+/// and the printed snapshots show every address, coordinate, tag and length word
+/// keeping the value last written (`NOC_CTRL` excepted).
 #[cfg(feature = "silicon")]
 mod silicon {
     use super::*;
 
-    /// Run alone, first. Initiator 0, the one the mover already uses; the first
-    /// request writes every register, the later ones only the changed words.
+    /// Initiator 0, the one the mover uses; the first request writes every register, the
+    /// later ones only the changed words.
     #[test]
     fn silicon_x6_minimal_persistence_probe() {
         harness::assert_on_silicon();
@@ -560,36 +298,13 @@ mod silicon {
         }));
     }
 
-    /// Run alone, second: the same on initiator 1 (`NIU_BASE + 0x800`), which
-    /// the fast path would use. Documented as functionally identical to
-    /// initiator 0; not yet driven by any code in this repository on silicon.
+    /// The same on initiator 1 (`NIU_BASE + 0x800`), which `noc::issue_read` uses.
     #[test]
     fn silicon_x6_initiator1_persistence_probe() {
         harness::assert_on_silicon();
         assert!(harness::survives(|dev| {
             persistence_case(dev, Skip::None, true).unwrap();
         }));
-    }
-
-    /// Run third, alone, after both persistence probes passed: the mover's fast
-    /// read path against the slow one over every shape of `cases`, inside
-    /// `survives`. Risk class: the same NoC #0 reads, endpoints and ports as the
-    /// established path (documented, measured); new only in that the requests go
-    /// through initiator 1.
-    #[test]
-    fn silicon_x6_fast_read_path_matches_the_slow_one() {
-        harness::assert_on_silicon();
-        assert!(harness::survives(|dev| {
-            fast_matches_slow(dev, false).unwrap();
-        }));
-    }
-
-    #[test]
-    fn silicon_x6_oracle_rejects_a_flipped_bit() {
-        harness::assert_on_silicon();
-        harness::in_device(|dev| {
-            assert!(fast_matches_slow(dev, true).is_err());
-        });
     }
 
     #[test]

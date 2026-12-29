@@ -26,6 +26,13 @@ hooks = [
     # `--all-targets`: there are no test targets, and asking for them fails
     # looking for a `test` crate that does not exist for a no_std target.
     { id = "cargo-clippy-firmware", name = "cargo clippy (firmware)", entry = "cargo clippy --manifest-path crates/tt-firmware/Cargo.toml --target riscv32im-unknown-none-elf --bins --lib -- -D warnings", language = "system", types = ["rust"], pass_filenames = false },
+    { id = "cargo-clippy-firmware-profile", name = "cargo clippy (firmware, profile build)", entry = "cargo clippy --manifest-path crates/tt-firmware/Cargo.toml --target riscv32im-unknown-none-elf --bins --lib --features profile -- -D warnings", language = "system", files = "^crates/(tt-firmware|tt-isa)/", types = ["rust"], pass_filenames = false },
+    # Links the images in every shipped feature set: one that outgrows its slot fails here.
+    { id = "cargo-xtask-fw-size", name = "firmware images fit their slots", entry = "cargo xtask fw-size", language = "system", files = "^(crates/(tt-firmware|tt-isa)/|xtask/src/fw_size\\.rs$)", pass_filenames = false },
+
+    # Burn's own tests, which `--workspace` does not build: their targets need the `run` feature, and
+    # `cargo xtask fetch-burn-tests` to have been run once.
+    { id = "cargo-clippy-conformance", name = "cargo clippy (conformance suite)", entry = "cargo clippy -p burn-tt-conformance --all-targets --features run -- -D warnings", language = "system", files = "^crates/(burn-tt-conformance|burn-tt|tt-tests/src)/", types = ["rust"], pass_filenames = false },
 
     # The backend-configuration table is generated from a pinned header. This
     # catches a hand-edit to the generated file, which would otherwise survive
@@ -48,6 +55,10 @@ hooks = [
     # Every unsupported Burn method needs a disposition (a reasoned `[-]`),
     # and a disposition for a method that now works is stale.
     { id = "cargo-xtask-burn-coverage", name = "Burn operation coverage is current", entry = "cargo xtask burn-coverage --check", language = "system", files = "^(crates/burn-tt/src/|xtask/src/|docs/guide/burn-op-coverage\\.md|Cargo\\.(toml|lock)|PINS\\.toml)", pass_filenames = false },
+    { id = "cargo-xtask-no-sim", name = "shipped crates carry nothing dev-only", entry = "cargo xtask check-no-sim-in-ship", language = "system", files = "((^|/)Cargo\\.(toml|lock)|^xtask/src/ship\\.rs)$", pass_filenames = false },
+    # Counts that only go down, and Markdown whose links and file names lead somewhere: a moved file fails here until
+    # the documents that name it follow. No `files` filter, since any path can be named by a document.
+    { id = "cargo-xtask-check-quality", name = "quality ceilings and document references", entry = "cargo xtask check-quality", language = "system", always_run = true, pass_filenames = false },
     { id = "cargo-xtask-no-flex", name = "Burn backend is independent of Flex", entry = "cargo xtask check-no-flex-in-backend", language = "system", files = "^(crates/burn-tt/|xtask/src/|Cargo\\.(toml|lock)|PINS\\.toml)", pass_filenames = false },
 
     { id = "cargo-xtask-gen-isa", name = "generated instruction table is current", entry = "cargo xtask gen-isa --check", language = "system", files = "^(crates/tt-isa/src/isa/|crates/tt-tests/tests/|xtask/src/|PINS\\.toml)", pass_filenames = false },

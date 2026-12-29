@@ -290,6 +290,8 @@ impl ProfileReport {
 
 #[cfg(test)]
 mod tests {
+    use tt_isa::mailbox::trace as ev;
+
     use super::super::*;
     use super::*;
     use tt_isa::dataflow::{Action, Stream};

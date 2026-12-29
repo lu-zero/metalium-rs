@@ -78,20 +78,35 @@ pub fn unpin_pages(fd: BorrowedFd<'_>, va: u64, size: u64) -> std::io::Result<()
     call(fd, abi::UNPIN_PAGES, &mut arg)
 }
 
+/// Words of 8 bytes in `QUERY_MAPPINGS`' argument: its count, then each entry.
+const QUERY_HEAD: usize = std::mem::size_of::<abi::QueryMappingsIn>() / 8;
+const QUERY_ENTRY: usize = std::mem::size_of::<abi::Mapping>() / 8;
+const _: () = {
+    // What makes a `[u64]` hold them: whole words, no stricter alignment.
+    assert!(std::mem::size_of::<abi::QueryMappingsIn>() == QUERY_HEAD * 8);
+    assert!(std::mem::size_of::<abi::Mapping>() == QUERY_ENTRY * 8);
+    assert!(std::mem::align_of::<abi::QueryMappingsIn>() <= std::mem::align_of::<u64>());
+    assert!(std::mem::align_of::<abi::Mapping>() <= std::mem::align_of::<u64>());
+};
+
 /// `QUERY_MAPPINGS` — the BAR apertures and the mmap keys that reach them.
 ///
 /// The argument is a flexible-array struct: a count, then that many entries
-/// written back by the driver (`memory.c:376-379`). Built as one byte buffer
-/// because Rust has no flexible array member.
+/// written back by the driver (`memory.c:376-379`). Built as one buffer of
+/// `u64`s, which has the structs' alignment, because Rust has no flexible array
+/// member.
 pub fn query_mappings(fd: BorrowedFd<'_>, count: u32) -> std::io::Result<Vec<abi::Mapping>> {
-    let head = std::mem::size_of::<abi::QueryMappingsIn>();
-    let entry = std::mem::size_of::<abi::Mapping>();
-    let mut buf = vec![0u8; head + entry * count as usize];
-    buf[0..4].copy_from_slice(&count.to_le_bytes());
+    let mut buf = vec![0u64; QUERY_HEAD + QUERY_ENTRY * count as usize];
+    let head = abi::QueryMappingsIn {
+        output_mapping_count: count,
+        ..Default::default()
+    };
+    // SAFETY: the buffer starts with `QUERY_HEAD` words, as large and as aligned as `head`
+    // (asserted above).
+    unsafe { buf.as_mut_ptr().cast::<abi::QueryMappingsIn>().write(head) };
 
-    // SAFETY: the buffer is at least as large as the driver will write, and is
-    // aligned to 8 by `Vec<u8>`'s allocator for this size class. The layout of
-    // the region the driver writes is checked in `tests/abi_layout.rs`.
+    // SAFETY: the driver writes `count` entries after the head, which is what the buffer holds.
+    // The layout of the region it writes is checked in `tests/abi_layout.rs`.
     let rc = unsafe {
         libc::ioctl(
             fd.as_raw_fd(),
@@ -102,23 +117,19 @@ pub fn query_mappings(fd: BorrowedFd<'_>, count: u32) -> std::io::Result<Vec<abi
     if rc < 0 {
         return Err(std::io::Error::last_os_error());
     }
+    Ok(reported(&buf))
+}
 
-    let mut out = Vec::new();
-    for i in 0..count as usize {
-        let at = head + entry * i;
-        let field = |o: usize, n: usize| &buf[at + o..at + o + n];
-        let id = u32::from_le_bytes(field(0, 4).try_into().unwrap());
-        if id == 0 {
-            continue;
-        }
-        out.push(abi::Mapping {
-            mapping_id: id,
-            reserved: 0,
-            mapping_base: u64::from_le_bytes(field(8, 8).try_into().unwrap()),
-            mapping_size: u64::from_le_bytes(field(16, 8).try_into().unwrap()),
-        });
-    }
-    Ok(out)
+/// The entries of a `QUERY_MAPPINGS` argument the driver has filled in; it
+/// clears those it does not use.
+fn reported(buf: &[u64]) -> Vec<abi::Mapping> {
+    buf[QUERY_HEAD..]
+        .chunks_exact(QUERY_ENTRY)
+        // SAFETY: a chunk is as large and as aligned as an entry (asserted above), and an entry is
+        // integers alone, for which any bytes are a value.
+        .map(|entry| unsafe { entry.as_ptr().cast::<abi::Mapping>().read() })
+        .filter(|m| m.mapping_id != 0)
+        .collect()
 }
 
 /// Reserve a TLB window of `size` bytes, returning its index and mmap keys.
@@ -214,4 +225,35 @@ pub fn lock_ctl(fd: BorrowedFd<'_>, index: u8, flags: u32) -> std::io::Result<bo
     };
     call(fd, abi::LOCK_CTL, &mut arg)?;
     Ok(arg.out_value == 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Entries are found where the C layout puts them, and cleared ones dropped.
+    #[test]
+    fn mappings_are_read_from_where_the_driver_writes_them() {
+        let words = |id: u32, base: u64, size: u64| [u64::from(id), base, size];
+        let mut buf = vec![3u64];
+        buf.extend(words(1, 0x10_0000_0000, 1 << 29));
+        buf.extend(words(0, 0, 0));
+        buf.extend(words(6, 0x60_0000_0000, 1 << 35));
+        let got = reported(&buf);
+        let got: Vec<_> = got
+            .iter()
+            .map(|m| (m.mapping_id, m.mapping_base, m.mapping_size))
+            .collect();
+        assert_eq!(
+            got,
+            [(1, 0x10_0000_0000, 1 << 29), (6, 0x60_0000_0000, 1 << 35)]
+        );
+        assert!(reported(&[0]).is_empty(), "a query of no entries");
+    }
+
+    #[test]
+    fn a_file_that_is_not_the_driver_refuses_the_query() {
+        let null = std::fs::File::open("/dev/null").unwrap();
+        assert!(query_mappings(std::os::fd::AsFd::as_fd(&null), 6).is_err());
+    }
 }

@@ -6,9 +6,23 @@
 //! conversation), `service_tier`, beta headers. What would change the reply is refused by name: tools the
 //! provider runs.
 
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::sse::Event as SseEvent;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::error::later;
 use super::reply::{lines, not_shown, prompt_ids, sealed, unsealed};
 use super::reply::{Change, End, Part, Protocol, Used};
-use super::*;
+use super::request::{json_format, parse, Body, Common, Settings, StopField};
+use super::{reply, response_id, ApiError, AppState};
+use crate::engine::room;
+use crate::grammar::Choice;
 use crate::stuck::circle;
 
 #[derive(Deserialize)]
@@ -43,7 +57,8 @@ impl IntoResponse for Refused {
             _ => "invalid_request_error",
         };
         let body = error(kind, &self.0.message);
-        later(self.0.status, (self.0.status, Json(body)).into_response())
+        let answer = (self.0.status, Json(body)).into_response();
+        self.0.why().of(later(self.0.status, answer))
     }
 }
 

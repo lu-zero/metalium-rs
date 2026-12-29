@@ -22,7 +22,7 @@
 //!   waits for the gather's reads, so the token follows the data, and the reserve keeps B off a
 //!   half NC may still be multicasting from. Its RISCV NC, at the
 //!   head of the chunk's writer section (before it waits for the chunk's results;
-//!   `session::streaming_segments` moves everything up to the transfer pop there), waits for the
+//!   `session::segments::streaming_segments` moves everything up to the transfer pop there), waits for the
 //!   token, waits until every reader of every strip it has sent so far has credited its freed word
 //!   (each reader's half is free for this strip), multicasts the strip from its slots to the same
 //!   slots in each rectangle of readers ([`crate::residency::rectangles`]; the rectangle never
@@ -112,13 +112,13 @@ pub fn probe_overwait(on: bool) {
 }
 
 /// The transfer stream's credit `action`, two deep: a block-stream product's packet's capacity
-/// (`session::streaming_segments`; its kernels are staged in halves).
+/// (`session::segments::streaming_segments`; its kernels are staged in halves).
 pub(crate) fn transfer(action: Action) -> [u32; 8] {
     Channel::local(0, Stream::Transfer, 2).credit(action)
 }
 
 /// Whether `e` is the transfer stream's pop: where a sender's writer prefix ends
-/// (`session::streaming_segments`).
+/// (`session::segments::streaming_segments`).
 pub fn is_transfer_pop(e: &[u32; 8]) -> bool {
     e[0] == op::CB && e[1] == Stream::Transfer.word() && e[2] == Action::Pop.word()
 }
@@ -558,7 +558,7 @@ mod tests {
 
     /// One unit's actors: RISCV B's list (the gathers inside their input credits), its kernel's
     /// chunks (what each must find in its slots), and RISCV NC's list (the writer sections, a
-    /// sender's prefix a chunk ahead, [`super::writer_list`]), as `session::streaming_segments` lays them out.
+    /// sender's prefix a chunk ahead, [`super::writer_list`]), as `session::segments::streaming_segments` lays them out.
     struct Unit {
         b: Vec<[u32; 8]>,
         chunks: Vec<Vec<(u32, Vec<u32>)>>,
@@ -597,7 +597,7 @@ mod tests {
                         unit.b.push(cb(Stream::Input, Action::Push));
                         sections.push(scatter.clone());
                     }
-                    // A job taken as one ownership region (`session::streaming_segments`; a
+                    // A job taken as one ownership region (`session::segments::streaming_segments`; a
                     // longer job splits into regions, and NC sends no further ahead than its
                     // region's end, as the layout before sending ahead did everywhere).
                     unit.nc.extend(super::writer_list(

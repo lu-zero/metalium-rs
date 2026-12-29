@@ -44,6 +44,12 @@
 //! * [`Kind::ConfigWhileBusy`] -- a `Config` write while an unpacker or the packer
 //!   still has an instruction in flight would change what it reads: drain first
 //!   with B7 (`Before::CONFIG`).
+//! * [`Kind::GprNotSettled`] -- a `WRCFG` (or a `RDCFG` into the same register) after GPR
+//!   arithmetic or a load (`ADDDMAREG` and the like, 3 cycles or more) reads the register's
+//!   *old* value unless a wait for C0 that blocks the Configuration Unit is between them; `NOP`s
+//!   do not do (`ScalarUnit.md`; row 104). `SETDMAREG`, one cycle, is asked
+//!   the same there and is not modelled: every configuration program relies on it, and no gate
+//!   on silicon has seen it fail.
 //! * [`Kind::MadMissedStall`] -- on the stream the backend receives, an `SFPMAD`
 //!   immediately followed by one of the cases its automatic stalling misses
 //!   (`SFPMAD.md`; [`Instruction::stalls_automatically_after_mad`]). Checked on the
@@ -63,6 +69,7 @@
 //! (`tt_kernels::code::Code::expand`) unrolled.
 
 use crate::backend::{block, cond};
+use crate::isa::generated::defs;
 use crate::isa::Instruction;
 
 /// The backend units whose in-flight work a wait can drain.
@@ -253,6 +260,59 @@ fn touches_memory(mnemonic: &str) -> bool {
         )
 }
 
+/// The GPRs a Scalar Unit instruction of more than one cycle writes, a bit a register.
+fn slow_gpr_results(i: Instruction) -> u64 {
+    match i.def().mnemonic() {
+        "ADDDMAREG" | "SUBDMAREG" | "MULDMAREG" | "BITWOPDMAREG" | "SHIFTDMAREG" | "CMPDMAREG"
+        | "LOADIND" | "LOADREG" => i.operand("ResultReg").map_or(0, |r| 1 << (r & 63)),
+        _ => 0,
+    }
+}
+
+/// The GPRs the Configuration Unit reads or writes for `i`: `WRCFG`'s one, or the aligned four of
+/// its 128-bit form, and `RDCFG`'s result.
+fn config_gprs(i: Instruction) -> u64 {
+    match i.def().mnemonic() {
+        "WRCFG" => {
+            let r = i.operand("InputReg").unwrap_or(0) & 63;
+            match i.operand("Is128Bit") {
+                Some(1) => 0xf << (r & !3),
+                _ => 1 << r,
+            }
+        }
+        "RDCFG" => i.operand("ResultReg").map_or(0, |r| 1 << (r & 63)),
+        _ => 0,
+    }
+}
+
+/// Walks a thread's stream for [`Kind::GprNotSettled`] alone: cheap enough for a host to put every
+/// program it makes through (`tt_kernels::code::Code::unsettled`).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct Settling(u64);
+
+impl Settling {
+    /// Take the next instruction; whether it makes the Configuration Unit use a GPR that the Scalar
+    /// Unit may still be writing.
+    pub fn next(&mut self, i: Instruction) -> bool {
+        // Of either unit, or a wait: nothing else reads or changes the GPRs' state here.
+        let (config, scalar) = (0xb0..=0xb1, [0x49, 0x68]);
+        let op = i.def().opcode();
+        if op == defs::STALLWAIT.opcode() {
+            let all = |v: Option<u32>, zero| v.filter(|&v| v != 0).unwrap_or(zero);
+            let holds = all(i.operand("BlockMask"), block::MATRIX);
+            let until = all(i.operand("ConditionMask"), 0x0f);
+            if holds & block::CONFIG != 0 && until & cond::SCALAR_OUTSTANDING != 0 {
+                self.0 = 0;
+            }
+        } else if config.contains(&op) {
+            return self.0 & config_gprs(i) != 0;
+        } else if (0x58..=0x5d).contains(&op) || scalar.contains(&op) {
+            self.0 |= slow_gpr_results(i);
+        }
+        false
+    }
+}
+
 /// What the checker found.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Kind {
@@ -263,6 +323,7 @@ pub enum Kind {
     DstMatrixToSfpu,
     ConfigNotLanded,
     ConfigWhileBusy,
+    GprNotSettled,
     MadMissedStall,
     ConfigShiftMaskAdjacent,
     EndsBusy,
@@ -358,6 +419,7 @@ pub fn check(
     let mut protected = [!0u32; Unit::COUNT];
     // Instructions issued since each unit last had work issued.
     let mut gap = [u32::MAX; Unit::COUNT];
+    let mut settling = Settling::default();
     let mut handoff = SemHandoff::Idle;
     // Effects that apply only to the next instruction.
     let mut after_mad = false;
@@ -422,6 +484,10 @@ pub fn check(
                 }
             }
             _ => {}
+        }
+
+        if settling.next(i) {
+            flag(Kind::GprNotSettled, Some(Unit::Scalar));
         }
 
         // A take's wait must hold the first data consumer after it. `SFPNOP` is
@@ -589,6 +655,41 @@ mod tests {
         assert!(misses(&weak, false)
             .iter()
             .any(|f| f.kind == Kind::PublishBeforeDrain));
+    }
+
+    /// A stepped GPR reaches `WRCFG` only past a C0 wait that holds the Configuration Unit:
+    /// not past `NOP`s, nor past a wait that holds something else (`ScalarUnit.md`).
+    #[test]
+    fn a_stepped_gpr_is_settled_before_the_configuration_reads_it() {
+        use crate::isa::generated::encode;
+        let step = encode::adddmareg(10, 11, 10).unwrap();
+        let write = |gpr| backend::write_word(gpr, 72).unwrap();
+        let settle = |holds| backend::stallwait(holds, cond::SCALAR_OUTSTANDING).unwrap();
+        let flagged = |s: &[Instruction]| {
+            misses(s, false)
+                .iter()
+                .any(|f| f.kind == Kind::GprNotSettled && f.consumer == "WRCFG")
+        };
+        assert!(!flagged(&[step, settle(block::CONFIG), write(10)]));
+        // Another register is not the one stepped.
+        assert!(!flagged(&[step, write(12)]));
+        for bad in [
+            std::vec![step, write(10)],
+            std::vec![
+                step,
+                encode::nop().unwrap(),
+                encode::nop().unwrap(),
+                write(10)
+            ],
+            std::vec![step, settle(block::UNPACKER), write(10)],
+            // Settled once, then stepped again.
+            std::vec![step, settle(block::CONFIG), step, write(10)],
+        ] {
+            assert!(flagged(&bad), "{bad:?}");
+        }
+        // The 128-bit form reads its aligned four.
+        assert!(flagged(&[step, encode::wrcfg(8, 1, 72).unwrap()]));
+        assert!(!flagged(&[step, encode::wrcfg(12, 1, 72).unwrap()]));
     }
 
     /// The pack roles' `SFPNOP` separator between a take and its `PACR` is not

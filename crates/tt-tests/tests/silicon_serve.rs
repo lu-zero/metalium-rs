@@ -41,7 +41,7 @@ use tt_models::prompt_sets::{inkling_2_mini, muse_glimmer_1_5, qwen4_35b_a3b, sm
 use tt_models::quant::Format;
 use tt_serve::api::{router, AppState};
 use tt_serve::engine::{self, Decoder, Event, Job};
-use tt_serve::models::{with_decoder, with_slots, Cards, EngineConfig, Model};
+use tt_serve::models::{with_decoder, with_slots, EngineConfig, Model};
 use tt_serve::slots::{self, Pick, SlotDecoder};
 use tt_serve::stop::{Phase, Stop};
 use tt_serve::text::{Delta, Text};
@@ -50,28 +50,36 @@ use tt_serve::watch::Watch;
 const STEPS: usize = 32;
 
 /// The card the runner chose (`--device`).
-fn one_card() -> Cards {
+fn one_card() -> burn_tt::LayoutSpec {
     let card =
         std::env::var("TT_SILICON_DEVICE").map_or(0, |d| d.parse().expect("a card's number"));
-    burn_tt::Topology::single(card).into()
+    burn_tt::LayoutSpec::single(card)
 }
 
-fn two_cards() -> Cards {
-    burn_tt::Topology::TensorParallel { cards: [0, 1] }.into()
+fn two_cards() -> burn_tt::LayoutSpec {
+    burn_tt::LayoutSpec::parse("tp:0,1").unwrap()
 }
 
-fn config(model: Model, cards: Cards, max_len: usize, chunks: &[usize]) -> EngineConfig {
+fn config(
+    model: Model,
+    layout: burn_tt::LayoutSpec,
+    max_len: usize,
+    chunks: &[usize],
+) -> EngineConfig {
+    // What the server's own code warns of is in the gate's log.
+    tt_serve::log::start(Default::default());
     EngineConfig {
         model,
-        cards,
+        layout,
         max_len,
         chunks: Some(chunks.to_vec()),
         experts: Format::Bfp8,
+        quantized: None,
         slots: 1,
         policy: Default::default(),
         keep: None,
         keep_host: None,
-        guess: model.guesses(),
+        guess: model.blocks().first().copied(),
     }
 }
 
@@ -279,7 +287,12 @@ fn serve_cases(
 
     let text = text(model);
     for (c, (got, secs)) in cases.iter().zip(&served) {
-        let (want, ids) = expected(&text, g, model.guesses(), &prompt_ids(&text, c, vars));
+        let (want, ids) = expected(
+            &text,
+            g,
+            !model.blocks().is_empty(),
+            &prompt_ids(&text, c, vars),
+        );
         println!(
             "MEASURE serve {label}: {:?}: {} tokens in {secs:.2} s; the generator's first {} of \
              {} tokens are HuggingFace's greedy continuation's",
@@ -528,7 +541,7 @@ fn smollm2_serves_its_own_greedy_reply_on_one_card() {
             let prompt = cases[..3].iter().flat_map(|c| c.prompt).copied();
             second_turn(
                 g,
-                m.guesses(),
+                !m.blocks().is_empty(),
                 "smollm2 one card",
                 &prompt.collect::<Vec<_>>(),
                 cases[1].prompt,
@@ -648,11 +661,11 @@ fn inkling_serves_on_two_cards() {
 fn qwen4_serves_on_two_cards() {
     if let Err(e) = tt_ttsim::fork_scope(|| {
         let m = Model::Qwen4_35bA3b;
-        let cards = m.default_cards();
+        let layout = m.default_layout();
         let chunks = m
-            .default_chunks(&cards, m.default_max_len())
+            .default_chunks(&layout, m.default_max_len())
             .expect("qwen4's chunks are measured");
-        let config = config(m, cards, m.default_max_len(), &chunks);
+        let config = config(m, layout, m.default_max_len(), &chunks);
         with_decoder(&config, |g, ready| {
             println!(
                 "MEASURE serve qwen4 pipeline: loaded in {:.1} s, traces built in {:.1} s, {} \
@@ -684,7 +697,7 @@ fn qwen4_serves_on_two_cards() {
             let message = prompt_ids(&text, &qwen4_35b_a3b::CASES[1], &vars);
             second_turn(
                 g,
-                m.guesses(),
+                !m.blocks().is_empty(),
                 "qwen4 pipeline",
                 &prompt_ids(&text, &long, &vars),
                 &message,
@@ -747,7 +760,7 @@ fn glimmer_serves_four_users_on_two_cards() {
     let m = Model::MuseGlimmer1_5;
     let config = EngineConfig {
         slots: m.default_slots(),
-        ..config(m, m.default_cards(), 8640, &[128, 960])
+        ..config(m, m.default_layout(), 8640, &[128, 960])
     };
     assert_eq!(config.slots, 4, "the model's slots");
     serves_users("glimmer", config, &muse_glimmer_1_5::CASES, "low");
@@ -762,11 +775,11 @@ fn glimmer_serves_four_users_on_two_cards() {
 )]
 fn qwen4_serves_two_users_on_two_cards() {
     let m = Model::Qwen4_35bA3b;
-    let cards = m.default_cards();
-    let chunks = m.default_chunks(&cards, m.default_max_len());
+    let layout = m.default_layout();
+    let chunks = m.default_chunks(&layout, m.default_max_len());
     let config = EngineConfig {
         slots: 2,
-        ..config(m, cards, m.default_max_len(), &chunks.unwrap())
+        ..config(m, layout, m.default_max_len(), &chunks.unwrap())
     };
     serves_users("qwen4", config, &qwen4_35b_a3b::CASES, "off");
 }
@@ -780,11 +793,11 @@ fn qwen4_serves_two_users_on_two_cards() {
 )]
 fn qwen4_makes_the_calls_it_is_asked_for() {
     let m = Model::Qwen4_35bA3b;
-    let cards = m.default_cards();
-    let chunks = m.default_chunks(&cards, m.default_max_len());
+    let layout = m.default_layout();
+    let chunks = m.default_chunks(&layout, m.default_max_len());
     let config = EngineConfig {
         slots: 2,
-        ..config(m, cards, m.default_max_len(), &chunks.unwrap())
+        ..config(m, layout, m.default_max_len(), &chunks.unwrap())
     };
     makes_calls(
         "qwen4",
@@ -804,7 +817,7 @@ fn glimmer_makes_the_calls_it_is_asked_for() {
     let m = Model::MuseGlimmer1_5;
     let config = EngineConfig {
         slots: m.default_slots(),
-        ..config(m, m.default_cards(), 8640, &[128, 960])
+        ..config(m, m.default_layout(), 8640, &[128, 960])
     };
     let cases = &muse_glimmer_1_5::CASES;
     makes_calls("glimmer", config, &[0, 1, 2, 3].map(|i| cases[i].chat));
@@ -1162,9 +1175,7 @@ fn a_stop_ends_a_build_and_the_card_is_well_after() {
     assert!(took < 60.0, "{took:.1} s");
 
     let d = burn_tt::TtDevice::new(0);
-    let Cards::Device(topology) = one_card() else {
-        unreachable!("one card is one device")
-    };
+    let topology = burn_tt::Topology::single(one_card().cards[0]);
     let topology = burn_tt::TtConfig::default().topology(topology);
     let _attached = burn_tt::attach_with(d, topology).unwrap();
     let a = burn::tensor::Tensor::<burn_tt::Tt, 2>::ones([64, 64], &d);

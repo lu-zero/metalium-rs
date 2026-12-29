@@ -30,7 +30,8 @@ output.
 | `gen-burn-ops` | `crates/burn-tt/src/generated/ops.rs`: native dispatch for `OVERRIDDEN` in `src/gen_burn.rs`, a refusal for the rest, Burn's composing defaults left alone. |
 | `burn-coverage` | [`docs/guide/burn-op-coverage.md`](../docs/guide/burn-op-coverage.md). `--check` also fails on an unsupported method without a reason in `src/burn_coverage.rs`, or a stale one. |
 | `check-isa-sources` | Parses `Bits32.py` and reports what it holds. |
-| `check-no-sim-in-ship` | No `SHIPPABLE` crate (`src/ship.rs`) reaches the simulator, and every workspace crate is classified. |
+| `check-no-sim-in-ship` | No `SHIPPABLE` crate (`src/ship.rs`) reaches the simulator, burn-flex (`tt-mnist` is exempt) or a dev-only feature (`dev-lock`, `ttinsn-experiment`), and every workspace crate is classified. |
+| `check-quality` | Each crate's Clippy allowances, functions with too many arguments, environment reads and `unwrap` outside tests, `expect` and panics where a request, a file or the hardware can be at fault, undocumented `unsafe` and files over 2,500 lines against the ceilings in `quality-ratchet.toml`; that `tt-isa` and `tt-firmware` have no external dependency; and that every relative link, anchor and file name in backticks in the tracked Markdown leads somewhere. `--list [CRATE]` prints every hit, `--tighten` lowers the ceilings to the present counts and never raises one. `--help` defines each count. |
 | `check-no-flex-in-backend` | `burn-tt` has no Flex dependency, its tests included. |
 
 ## Running on cards
@@ -52,7 +53,7 @@ cargo xtask silicon --smoke --release --device 0
 |---|---|
 | `--device N\|all` | The card (default 0). `all` runs the selection on each card in turn, which only multi-card work needs. |
 | `--filter S` | Tests whose `binary::test` name contains `S`; repeatable, run in that order. A filter that matches nothing fails the run. |
-| `--smoke` | Adds the `SMOKE` filters of `src/silicon.rs`: the everyday check of burn-tt against burn-flex, and the only routine run of the model workloads. |
+| `--smoke` | Adds the `SMOKE` filters of `src/silicon/smoke.rs`: the everyday check of burn-tt against burn-flex, and the only routine run of the model workloads. |
 | `--include-ignored` | Also runs `#[ignore]` probes. |
 | `--keep-going` | Continues after a failure. The default is to stop, because a failed gate may leave the card in a bad state. |
 | `--timeout-secs N` | The limit of a test (120 s). Without it, the gates in `LONG` have their own. |
@@ -72,7 +73,7 @@ wrapper that takes the lock runs the command with `TT_LOCK_CARD` (`0`, `1` or `a
 addresses, for `card-reset`) set. The wrapper is the host's own (`tt-lock.sh 0|1|all cmd...`), not part of this
 repository. Under `0` or `1` the other card may be busy, so xtask refuses another `--device`, `--device all`, a
 `TT_TOPOLOGY` that names the other card, and tests known to open both (`TWO_CARD_BINARIES` and `TWO_CARD_WORDS` in
-`src/silicon.rs`). A test those names miss is refused when it opens the other card, by `tt-kmd`'s development feature
+`src/silicon/lock.rs`). A test those names miss is refused when it opens the other card, by `tt-kmd`'s development feature
 `dev-lock`.
 
 ## Performance tools

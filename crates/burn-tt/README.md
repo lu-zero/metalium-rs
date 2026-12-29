@@ -108,11 +108,13 @@ instead; the doc comment is the contract.
 | Area | Functions |
 |---|---|
 | Norms, rotary embedding | `rms_norm`, `rms_norm_heads`, `rms_norm_grouped`, `sum_norm_add`, `rope` |
+| Dynamic filters | `grouped_filter`: two causal taps over blocks of rows, a coefficient a group of 16 columns |
 | Products with a named result dtype | `matmul_as`, `matmul_wide`, `attention_wide`, `silu_mul_as`, `rms_norm_as` |
+| A product's result in a block format | `matmul_stored`, `packs_bfp8` |
 | Attention over long caches ([guide](../../docs/guide/attention.md)) | `attention_online`, `attention_bounded`, `attention_sinks`, `attention_partials`, `attention_chosen`, `select_blocks`, `write_block_cache` |
 | Mixture of experts ([guide](../../docs/guide/mixture-of-experts.md)) | `matmul_routed`, `matmul_grouped`, `route_pages`, `top_k_pick_normalize`, `moe_grouped_fused` |
 | Linear attention, short convolutions | `delta_rule`, `delta_wy`, `causal_conv` |
-| Selection, sampling | `top_k_ids`, `wide_top_k_ids`, `fold_row` |
+| Selection, sampling | `top_k_ids`, `wide_top_k_ids`, `top_k_candidates`, `fold_row` |
 
 ## Seeing what ran
 
@@ -134,12 +136,12 @@ A few things that surprise:
 |---|---|
 | `lib.rs` | `TtBackend`, `TtDevice`, the public names |
 | `ops.rs`, `ops/` | native operations; `generated/ops.rs` routes to them. Never edit it: change `OVERRIDDEN` in `xtask/src/gen_burn.rs` and run `cargo xtask gen-burn-ops` |
-| `fusion/` | the fusers, and the custom operations in `Tt`'s stream |
-| `server.rs`, `registry.rs`, `opener.rs`, `topology.rs` | the thread that owns a device, its `Engine`s, and how a device is opened |
-| `tensor.rs`, `views.rs`, `storage.rs`, `traffic.rs` | tensors on the host and the card, strided views, physical formats, transfer accounting |
+| `fusion/` | the fusers, how a match runs (`execute.rs`), and the custom operations in `Tt`'s stream |
+| `server.rs`, `server/`, `registry.rs`, `opener.rs`, `topology.rs` | the thread that owns a device, its `Engine`s, and how a device is opened. In `server/`: `engine.rs` the trait, `card/engine.rs` and `mesh/engine.rs` its two engines here, `buffers/` the ops over an engine's tensors, `client/` the same ops as the backend queues them |
+| `tensor.rs`, `tensor/`, `views.rs`, `storage.rs`, `traffic.rs` | tensors on the host and the card, strided views, physical formats, transfer accounting |
 | `matmul_mode.rs`, `numerics.rs` | the precision scopes |
-| `trace.rs`, `resident.rs` | traces; a data set kept on the card |
-| `tp.rs`, `mesh_pair.rs`, `distributed.rs` | tensor parallelism, two joined devices, the all-reduce |
+| `trace.rs`, `trace/`, `resident.rs` | traces; a data set kept on the card |
+| `tp.rs`, `tp/`, `mesh_group.rs`, `mesh_group/`, `mesh_pair.rs`, `distributed.rs` | tensor parallelism, joined devices, the same for two, the all-reduce |
 | `report.rs`, `profile.rs` | what ran where, and for how long |
 
 To add an operation, read [adding-an-op.md](../../docs/guide/adding-an-op.md).

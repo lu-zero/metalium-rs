@@ -425,6 +425,8 @@ fn check_bounds(bar: Bar, offset: u64, len: usize) -> tt_device::Result<()> {
     }
 }
 
+// Each access relies on the trait's contract, which its callers keep: the bytes are the host's only
+// while nothing queued on the card reads or writes them.
 impl tt_device::HostMemory for host::HostBuffer {
     fn noc_address(&self) -> u64 {
         host::HostBuffer::noc_address(self)
@@ -433,13 +435,18 @@ impl tt_device::HostMemory for host::HostBuffer {
         host::HostBuffer::len(self)
     }
     fn read(&self, offset: usize, dst: &mut [u8]) {
-        dst.copy_from_slice(&self.as_slice()[offset..offset + dst.len()]);
+        // SAFETY: the trait's contract: no DMA of the card's is under way in the buffer.
+        let bytes = unsafe { self.as_slice() };
+        dst.copy_from_slice(&bytes[offset..offset + dst.len()]);
     }
     fn write(&mut self, offset: usize, src: &[u8]) {
-        self.as_mut_slice()[offset..offset + src.len()].copy_from_slice(src);
+        // SAFETY: as `read`.
+        let bytes = unsafe { self.as_mut_slice() };
+        bytes[offset..offset + src.len()].copy_from_slice(src);
     }
     fn with_bytes(&mut self, f: &mut dyn FnMut(&mut [u8])) {
-        f(self.as_mut_slice())
+        // SAFETY: as `read`, for as long as `f` runs.
+        f(unsafe { self.as_mut_slice() })
     }
 }
 

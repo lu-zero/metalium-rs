@@ -267,6 +267,8 @@ fn invalid_shapes_and_failed_construction_leave_session_usable() {
         for _ in 0..3 {
             assert!(s.copy_xmov(&invalid).is_err());
             assert!(s.copy_bf16_xmov(&invalid_bf16).is_err());
+            // What is given back while the queue runs is free once it has ended.
+            s.sync().unwrap();
             assert_eq!(
                 s.dram_free_bytes(),
                 before,

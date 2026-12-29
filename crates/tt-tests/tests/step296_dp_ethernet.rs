@@ -487,7 +487,7 @@ fn a_capture_that_panics_leaves_neither_card_capturing() {
             vec![t]
         });
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            PairTrace::capture(d, [&ins[0], &ins[1]], || {
+            PairTrace::capture(d, [&ins[0], &ins[1]], || -> ([Vec<TtTensor>; 2], _) {
                 let _ = exchange([&ins[0][0], &ins[1][0]]).unwrap();
                 panic!("a step failing inside its capture");
             })

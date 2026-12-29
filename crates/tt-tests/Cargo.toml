@@ -63,7 +63,7 @@ tt-kmd = { workspace = true, features = ["dev-lock"] }
 # The dummy card (`src/plan.rs`): models' traces built without a card. Dev-only, as this crate.
 tt-dummy.workspace = true
 # A plan's reports (`src/plan.rs`).
-serde_json = "1"
+serde_json.workspace = true
 
 [dev-dependencies]
 burn-flex.workspace = true
@@ -71,15 +71,21 @@ image.workspace = true
 burn-tensor.workspace = true
 burn.workspace = true
 # The general-model gate trains the model `tt-mnist --model transformer` times.
-tt-mnist = { path = "../tt-mnist" }
+tt-mnist.workspace = true
 # The model ladder (step165 onward): pretrained models and their loader.
-tt-models = { path = "../tt-models" }
+# `oracle`: a workspace build, and so its clippy, covers `glimmer-acceptance` too.
+tt-models = { workspace = true, features = ["oracle"] }
+tt-quant.workspace = true
 # silicon_serve: the OpenAI-compatible server end to end on the card, driven over its router.
-tt-serve = { path = "../tt-serve" }
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
-tokio = { version = "1", features = ["rt", "sync"] }
-tower = { version = "0.5", default-features = false, features = ["util"] }
-http-body-util = "0.1"
-serde_json = "1"
+tt-serve.workspace = true
+axum.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
+tower.workspace = true
+http-body-util.workspace = true
+# `examples/glimmer_long_reference.rs`: a long text's F32 logits, kept for silicon_glimmer_agreement.
+safetensors.workspace = true
 # step145: the f64 oracle for `gelu` (`erfc`), independent of the programs.
 libm.workspace = true
+
+[lints]
+workspace = true

@@ -169,6 +169,9 @@ fn run(
     };
     let _ = bits(call());
     let (out, report) = burn_tt::with_report(call);
+    // Read before the probes are cleared: the device's thread builds the op's jobs after the call.
+    let out = bits(out);
+    let jobs = tt_kernels::attention::probe_partials_last().1 as u64;
     burn_tt::set_attention_rows(true);
     tt_kernels::attention::probe_partials_rounds(None);
     assert_native_model(&report);
@@ -179,10 +182,7 @@ fn run(
         c.what,
         burn_tt::attention_fallbacks_named()
     );
-    (
-        bits(out),
-        tt_kernels::attention::probe_partials_last().1 as u64,
-    )
+    (out, jobs)
 }
 
 /// Two units: a chunk's items leave each several rounds a job.

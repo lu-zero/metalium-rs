@@ -1028,6 +1028,10 @@ fn thin_score_moved(block: [usize; 3], reuse: Reuse, us: f64) -> f64 {
 /// new times for the next build; another key (other product code, firmware or knobs), and it
 /// searches in full.
 #[test]
+#[cfg_attr(
+    feature = "silicon",
+    ignore = "the gate's own scores, which a card keeps no list of: simulator only"
+)]
 fn another_build_times_an_earlier_one_s_fastest_alone() {
     let dir = std::env::temp_dir().join(format!("tt-step245-lists-{}", std::process::id()));
     type Scores = tt_kernels::session::BlockScores;

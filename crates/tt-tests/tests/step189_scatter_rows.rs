@@ -313,6 +313,44 @@ fn one_batch_split_between_units_writes_each_row_once_from_its_last_index() {
     });
 }
 
+/// Narrow rows at 33 to 256 indices on units enough: a batch of 32 after another, each an op over
+/// many units, leaves what one op leaves, a row named in two batches the later one's. Told apart by
+/// the lists the units ran: more than the one a tile column. (The control on the order: the first
+/// batch's row put back, the host's own result differs.)
+#[test]
+fn batches_one_after_another_leave_the_last_row() {
+    with_units(8, |s| {
+        for (cols, n) in [(64usize, 128usize), (32, 256), (40, 33), (64, 100)] {
+            let rows = 32 * 40;
+            let bits = raw_bits(cols as u64 + 9, rows * cols);
+            let t = s.upload_bits(&bits, rows, cols, Elem::F32).unwrap();
+            let mut idx: Vec<u32> = (0..n as u32).map(|i| (i * 37 + 11) % 1280).collect();
+            idx[n - 1] = idx[2];
+            let values = raw_bits(n as u64, n * cols);
+            let di = s.upload_bits(&idx, n, 1, Elem::I32).unwrap();
+            let dv = s.upload_bits(&values, n, cols, Elem::F32).unwrap();
+            let want = expected(&bits, cols, &idx, &values);
+            let first_wins = {
+                let (mut i, mut v) = (idx.clone(), values.clone());
+                i.truncate(n - 1);
+                v.truncate((n - 1) * cols);
+                expected(&bits, cols, &i, &v)
+            };
+            assert_ne!(want, first_wins, "the control");
+            let before = s.lists_per_tile();
+            s.scatter_rows_into(&t, &di, &dv, true).unwrap();
+            let what = format!("{n} rows of {cols} columns");
+            assert_bits(&s.download_bits(&t).unwrap(), &want, &what);
+            let after = s.lists_per_tile();
+            let ran = after.iter().zip(&before).filter(|(a, b)| a > b).count();
+            assert!(ran > cols.div_ceil(32), "{what}: on {ran} units");
+            for x in [t, di, dv] {
+                s.free(x).unwrap();
+            }
+        }
+    });
+}
+
 /// Negative controls: an index at the row count, or negative, is `DOMAIN`
 /// from the mover (code 11), and the valid indices beside it do not rescue it.
 #[test]
@@ -565,16 +603,23 @@ fn a_trace_replays_a_row_scatter_at_the_indices_it_finds() {
 /// for 32 rows; one or two batches; on one tile and on four -- must leave the host's writes, bit
 /// for bit, every time. The record's unit gate (`scatter_rows_writes_a_whole_tile_row_as_tiles`)
 /// checks which form each start takes; this checks that both land on the card.
+///
+/// `burn_tt::write_rows`, whose caller promises rows named once, deals a tile column's batches over
+/// the units: five of them on eight, from starts seven rows apart, so that two units write rows of
+/// one tile and neighbouring face rows of one GDDR word.
 #[test]
 fn a_chunk_s_rows_land_whole_at_any_start_a_replay_finds() {
-    const STEP: usize = 16;
-    let (rows, cols) = (160usize, 96usize);
-    for (tiles, half, n) in [
-        (1usize, false, 32usize),
-        (4, false, 64),
-        (4, true, 32),
-        (1, true, 64),
+    let cols = 96usize;
+    for (tiles, half, n, once) in [
+        (1usize, false, 32usize, false),
+        (4, false, 64, false),
+        (4, true, 32, false),
+        (1, true, 64, false),
+        (8, false, 160, true),
+        (8, true, 160, true),
+        (8, true, 150, true),
     ] {
+        let (rows, step) = if once { (192, 7) } else { (160, 16) };
         with_device(
             Config {
                 tiles: Some(burn_tt::TileChoice::Count(tiles)),
@@ -610,20 +655,24 @@ fn a_chunk_s_rows_land_whole_at_any_start_a_replay_finds() {
                 let cache = stored(&table, [rows, cols]);
                 let values = exact(6, n * cols);
                 let v = stored(&values, [n, cols]);
-                let starts = (rows - n) / STEP + 1;
+                let starts = (rows - n) / step + 1;
                 let x = Tensor::<TtBackend, 2>::zeros([1, starts], &d).add_scalar(0.0);
                 let TensorPrimitive::Float(input) = x.clone().into_primitive() else {
                     unreachable!()
                 };
                 let (trace, _) = burn_tt::Trace::capture(&input, || {
-                    let start = x.clone().argmax(1).reshape([1]).mul_scalar(STEP as i64);
+                    let start = x.clone().argmax(1).reshape([1]).mul_scalar(step as i64);
                     let at = (start.expand([n])
                         + Tensor::<TtBackend, 1, Int>::arange(0..n as i64, &d))
                     .reshape([n, 1]);
-                    let out = cache
-                        .clone()
-                        .scatter_nd(at, v.clone(), IndexingUpdateOp::Assign)
-                        .cast(burn::tensor::DType::F32);
+                    let out = match once {
+                        true => burn_tt::write_rows(cache.clone(), &at, v.clone()),
+                        false => {
+                            let assign = IndexingUpdateOp::Assign;
+                            cache.clone().scatter_nd(at, v.clone(), assign)
+                        }
+                    };
+                    let out = out.cast(burn::tensor::DType::F32);
                     let TensorPrimitive::Float(out) = out.into_primitive() else {
                         unreachable!()
                     };
@@ -633,7 +682,7 @@ fn a_chunk_s_rows_land_whole_at_any_start_a_replay_finds() {
                 for k in (0..starts).rev().chain(0..starts) {
                     let mut one_hot = vec![0.0f32; starts];
                     one_hot[k] = 1.0;
-                    let idx: Vec<u32> = (0..n).map(|i| (k * STEP + i) as u32).collect();
+                    let idx: Vec<u32> = (0..n).map(|i| (k * step + i) as u32).collect();
                     let want = expected(
                         &table.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
                         cols,
@@ -649,7 +698,7 @@ fn a_chunk_s_rows_land_whole_at_any_start_a_replay_finds() {
                     assert_bits(
                         &got,
                         &want,
-                        &format!("{n} rows from {} ({dtype:?}, {tiles} tiles)", k * STEP),
+                        &format!("{n} rows from {} ({dtype:?}, {tiles} tiles)", k * step),
                     );
                 }
             },

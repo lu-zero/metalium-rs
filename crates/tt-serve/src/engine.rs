@@ -8,7 +8,7 @@ use std::sync::{mpsc, Arc};
 use tokio::sync::mpsc::UnboundedSender;
 use tt_models::generate::TracedGenerator;
 use tt_models::generate::{FixedShapeDecoder, GenerateError, Sampler, TracedBackend};
-use tt_models::pipeline::{Prompted, StagedDecoder, TracedPipeline};
+use tt_models::pipeline::{Prompted, ShardedDecoder, TracedPipeline};
 
 use crate::grammar::Rules;
 use crate::slots::{self, IsLost, Pick, Policy, SlotDecoder};
@@ -166,7 +166,7 @@ impl<M: FixedShapeDecoder<B>, B: TracedBackend> Decoder for TracedGenerator<'_, 
 }
 
 /// A model's layers in two stages, one on each of two cards (Qwen4).
-impl<B: TracedBackend, M: StagedDecoder<B> + Sync> Decoder for TracedPipeline<'_, M, B> {
+impl<B: TracedBackend, M: ShardedDecoder<B>> Decoder for TracedPipeline<'_, M, B> {
     fn max_len(&self) -> usize {
         TracedPipeline::max_len(self)
     }
@@ -332,7 +332,7 @@ impl<D: Decoder + ?Sized> SlotDecoder for OneSlot<'_, D> {
 }
 
 /// A layer pipeline of several slots (`TracedPipeline::with_slots`), two of them in it at once.
-pub struct Overlapped<'p, 'm, M: FixedShapeDecoder<B>, B: TracedBackend>(
+pub struct Overlapped<'p, 'm, M: ShardedDecoder<B>, B: TracedBackend>(
     pub &'p TracedPipeline<'m, M, B>,
 );
 
@@ -340,7 +340,7 @@ pub struct Overlapped<'p, 'm, M: FixedShapeDecoder<B>, B: TracedBackend>(
 /// but the first's and the last's halves, and a reply waits for them all.
 const TURN_CHUNKS: usize = 4;
 
-impl<B: TracedBackend, M: StagedDecoder<B> + Sync> SlotDecoder for Overlapped<'_, '_, M, B> {
+impl<B: TracedBackend, M: ShardedDecoder<B>> SlotDecoder for Overlapped<'_, '_, M, B> {
     fn slots(&self) -> usize {
         self.0.slots()
     }

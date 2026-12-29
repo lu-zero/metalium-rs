@@ -40,6 +40,7 @@ mod generated;
 mod host;
 mod host_rows;
 mod matmul_mode;
+pub mod mesh_group;
 pub mod mesh_pair;
 mod numerics;
 pub mod opener;
@@ -69,10 +70,17 @@ pub use ops::block_cache::{
     attention_chosen, attention_chosen_runs, block_cache_shape, blocks_fit, take_blocks,
     write_block_cache, ChosenShape,
 };
-pub use ops::chosen::{block_rows, select_blocks, wide_top_k_ids};
+#[doc(hidden)]
+pub use ops::chosen::candidates_on_host;
+pub use ops::chosen::{
+    block_rows, select_blocks, top_k_candidates, top_k_of_pairs, top_k_pairs, wide_top_k_ids,
+    TOP_PAIRS,
+};
 pub use ops::delta_rule::{delta_rule, delta_wy, delta_wy_raw, delta_wy_raw_from};
 #[doc(hidden)]
 pub use ops::delta_rule::{delta_rule_one_op, set_delta_rule_one_op};
+pub use ops::grouped_filter::{grouped_filter, grouped_filter_on, FILTER_GROUP};
+pub use ops::index::write_rows;
 #[doc(hidden)]
 pub use ops::norm::{
     rms_norm, rms_norm_count, rms_norm_grouped, rms_norm_grouped_count, rms_norm_grouped_refusals,
@@ -80,7 +88,9 @@ pub use ops::norm::{
 };
 #[doc(hidden)]
 pub use ops::rope::{rope, rope_as, rope_count};
-pub use ops::rounded::{attention_wide, matmul_as, matmul_wide, rms_norm_as, silu_mul_as};
+pub use ops::rounded::{
+    attention_wide, matmul_as, matmul_stored, matmul_wide, packs_bfp8, rms_norm_as, silu_mul_as,
+};
 pub use ops::sandwich::{sum_norm_add, sum_norm_add_on, NormScale};
 pub use ops::short_conv::{causal_conv, conv_state_shift, window_rows, ConvEpilogue, WindowRows};
 #[doc(hidden)]
@@ -116,7 +126,7 @@ pub use server::{
     SessionSlot, SortedBuffers, TraceRun,
 };
 #[doc(hidden)]
-pub use server::{one_card_unused, Zeros};
+pub use server::{one_card_unused, GroupedFilter, Zeros};
 pub use tensor::kept_made;
 #[cfg(feature = "fusion")]
 pub use tensor::TtHandle;
@@ -128,10 +138,14 @@ pub use trace::{
     set_l1_region, set_profile_buffer, set_residency, set_state_in_place,
 };
 pub use trace::{
-    may_build, stop_builds, SetFootprint, SharedStateTraces, StepTiming, Trace, TracedInference,
-    TracedTrainingStep,
+    may_build, overwrite, stop_builds, SetFootprint, SharedStateTraces, StepTiming, Trace,
+    TracedInference, TracedTrainingStep,
 };
 /// Where a model's startup goes, stage by stage: [`tt_kernels::startup`].
+pub use tt_kernels::cache::available_memory;
+pub use tt_kernels::sfpu::candidates::{
+    first_largest as first_of_candidates, largest as largest_of_candidates,
+};
 pub use tt_kernels::startup;
 pub use tt_kernels::tensor::Routed;
 #[doc(hidden)]
@@ -154,7 +168,7 @@ pub use registry::{
     attach_with, attach_with_opener, detach, init, refuse_default_engine, reset_default_engine,
     set_default_engine, EngineFactory, TtConfig,
 };
-pub use topology::{parse_tiles, tiles_from_env, Topology};
+pub use topology::{parse_tiles, tiles_from_env, LayoutSpec, Topology};
 pub use traffic::{
     device_time, record_transfers, take_transfers, tensor_traffic, Direction, TensorTraffic,
     Transfer,

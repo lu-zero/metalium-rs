@@ -50,11 +50,13 @@ tt-mnist   tt-models   tt-serve          applications
 | `burn-tt` | Burn's operations over `tt-kernels` | Fall back to the host for arithmetic |
 | `tt-ttsim`, `tt-ttsim-sys` | The simulator's `Transport` | Reach a shipped crate |
 | `tt-dummy` | A `Transport` that executes nothing, for planning without a card | Reach a shipped crate |
+| `tt-quant` | Offline quantization of a model's matrices to BFP8, BFP4 and BFP2; a card can compute its large products | Reach a shipped crate |
 | `tt-tests`, `burn-tt-conformance` | The gates; Burn's own backend tests | Reach a shipped crate |
 
 `xtask/src/ship.rs` lists every workspace crate as `SHIPPABLE` or `DEV_ONLY`, and CI enforces two boundaries:
-`cargo xtask check-no-sim-in-ship` (no shipped crate depends on the simulator) and `check-no-flex-in-backend` (`burn-tt`
-never depends on burn-flex, the CPU backend the gates compare against).
+`cargo xtask check-no-sim-in-ship` (no shipped crate depends on the simulator, on a dev-only feature or, `tt-mnist` apart,
+on burn-flex, the CPU backend the gates compare against) and `check-no-flex-in-backend` (`burn-tt` never depends on
+burn-flex, its tests included).
 
 ## One tile, five cores
 
@@ -128,7 +130,9 @@ past the edge.
 
 | Region | From | Size | Holds |
 |---|--:|--:|---|
-| Firmware images | `0x0_0000` | 80 KiB | B from 0 (its reset address is hardwired), the three roles, NC's jump stub |
+| B's reset vector | `0x0_0000` | 16 B | A jump to B's image (its reset address is hardwired) |
+| The ARC's counter | `0x0_0010` | 16 B | Nothing of ours: the ARC firmware writes a word here at any time |
+| Firmware images | `0x0_0020` | 80 KiB | B, the three roles, NC's jump stub |
 | Mover | `0x1_3F00` | 24 KiB | B's list ring, transpose scratch, trace chunks |
 | NC image | `0x1_A000` | 24 KiB | The writer |
 | `DATA` | `0x2_0000` | 896 KiB | Every kernel's operands, results and circular buffers |

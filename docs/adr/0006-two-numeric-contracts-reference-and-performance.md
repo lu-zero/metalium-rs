@@ -8,9 +8,12 @@ affected_paths:
   - "docs/learnings/tt-metal-comparison.md"
   - "crates/burn-tt/src/registry.rs"
   - "crates/burn-tt/src/matmul_mode.rs"
-  - "crates/burn-tt/src/ops.rs"
+  - "crates/burn-tt/src/ops/storage_cast.rs"
+  - "crates/burn-tt/src/ops/matmul.rs"
+  - "crates/burn-tt/src/ops/float/matmul.rs"
   - "crates/tt-kernels/src/matmul.rs"
-  - "crates/tt-models/src/generate.rs"
+  - "crates/tt-models/src/generate/decoder.rs"
+  - "crates/tt-models/src/generate/traced/build.rs"
 ---
 
 # 6. Two numeric contracts: reference for conformance and training, performance as the inference default
@@ -25,7 +28,7 @@ ADR 0005 gave every op a numeric contract. Its default fixes:
 Every other choice is a separately named opt-in contract.
 
 **What the review found (2026-11-09, [tt-metal comparison](../learnings/tt-metal-comparison.md)).** This default binds performance more than any schedule left to tune:
-- **BF16 is storage only.** BF16 and F16 arithmetic widens to F32 through separate cast ops (`burn-tt/src/ops.rs`, `cast_native`). So activations move as 4 KiB F32 tiles, and every matmul output packs to an FP32 slot.
+- **BF16 is storage only.** BF16 and F16 arithmetic widens to F32 through separate cast ops (`burn-tt/src/ops/storage_cast.rs`, `cast_native`). So activations move as 4 KiB F32 tiles, and every matmul output packs to an FP32 slot.
 - **Prefill sits far below the card.** Its products reach at best ~30 TFLOPS. On p150, tt-metal reaches:
   - 168 TFLOPS at HiFi4;
   - 240 at BF16-HiFi2;

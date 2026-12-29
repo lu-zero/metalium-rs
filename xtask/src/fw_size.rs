@@ -43,7 +43,6 @@ const HOT: &[&str] = &[
     "issue_l1_write",
     "credit",
     "multicast_l1",
-    "issue_read",
     "run_record",
     "pump",
     "gather_by_column",

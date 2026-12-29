@@ -11,10 +11,14 @@
 //! What every entry depends on beyond its own inputs is [`build`]'s: the source of the code that
 //! builds programs and lists ([`SOURCE`]), and every `TT_*` knob in the environment ([`knobs`]).
 //!
+//! What is kept is bounded where it grows ([`prune`]): the residency plans, a folder a build, and the trace
+//! snapshots (`crate::trace_snapshot`). The other files are a few kilobytes a build.
+//!
 //! Kept so far: the measured block choices (`crate::tensor`, [`BLOCKS_VERSION`]), and each measured
 //! product's fastest candidates, which outlive a build (`crate::shortlist`, [`SHORTLISTS_VERSION`]).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 /// The format of the block-choice file (`crate::tensor::use_block_cache`). Raise it whenever
 /// the file's lines, or what a question or choice means, change.
@@ -47,11 +51,12 @@ pub const PRODUCT_SOURCE: &str = env!("TT_PRODUCT_SOURCE");
 /// already built are run). What changes the traces built beside a measured one (the cache's
 /// length, its chunks, the decode steps' lengths, the topology) stays a knob: whether a candidate
 /// fits a unit's program cache depends on them.
-const NOT_KNOBS: [&str; 25] = [
+const NOT_KNOBS: [&str; 26] = [
     "TT_CACHE",
     "TT_CACHE_DIR",
     "TT_BLOCK_CHOICES",
     "TT_TRACE_SNAPSHOTS",
+    "TT_TRACE_SNAPSHOTS_GB",
     "TT_SILICON_DEVICE",
     "TT_CARD_LOCK_CHILD",
     "TT_FORK_TIMEOUT_SECS",
@@ -140,6 +145,68 @@ pub fn root() -> Option<PathBuf> {
     var("HOME").map(|home| PathBuf::from(home).join(".cache").join("metalium-rs"))
 }
 
+/// The host's available memory (`MemAvailable`), if `/proc/meminfo` says.
+pub fn available_memory() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = info.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib * 1024)
+}
+
+/// How much of one kind of entry is kept.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Limit {
+    /// An entry not used for longer is removed.
+    pub age: Duration,
+    /// The bytes all of them may take on the drive: past it the least recently used are removed first.
+    pub bytes: u64,
+}
+
+/// One entry of a cache, as [`prune`] weighs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub path: PathBuf,
+    /// When it was last used ([`used_now`]).
+    pub used: SystemTime,
+    /// What it takes on the drive.
+    pub bytes: u64,
+}
+
+/// Which of `entries` go so that the rest are within `limit` and their removal frees `free` bytes at least,
+/// if all of them do: the ones not used for too long, then the least recently used.
+pub fn prune(mut entries: Vec<Entry>, limit: Limit, free: u64, now: SystemTime) -> Vec<Entry> {
+    entries.sort_by(|a, b| (a.used, &a.path).cmp(&(b.used, &b.path)));
+    let mut kept: u64 = entries.iter().map(|e| e.bytes).sum();
+    let mut freed = 0;
+    entries.retain(|e| {
+        // A time ahead of the clock is one just used.
+        let old = now.duration_since(e.used).unwrap_or_default() > limit.age;
+        let goes = old || kept > limit.bytes || freed < free;
+        if goes {
+            kept -= e.bytes;
+            freed += e.bytes;
+        }
+        goes
+    });
+    entries
+}
+
+/// Say that the file or folder at `path` was used now: its time of last change, since a drive may not keep
+/// that of the last read. A failure costs it its place among the recently used, no more.
+pub fn used_now(path: &Path) {
+    if let Ok(f) = std::fs::File::open(path) {
+        let _ = f.set_modified(SystemTime::now());
+    }
+}
+
+/// Whether `name` is an entry's: a fingerprint's sixteen hex digits. Nothing else is ever removed.
+pub fn is_entry(name: &str) -> bool {
+    name.len() == 16
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// A stable digest of what a cached product depends on: 64-bit FNV-1a over length-prefixed
 /// parts, the same in every process and every build (unlike `std`'s hashers, whose output is
 /// not promised across releases).
@@ -207,6 +274,56 @@ mod tests {
         );
         assert_ne!(Fingerprint::new("t", 1), Fingerprint::new("t", 2));
         assert_ne!(Fingerprint::new("t", 1), Fingerprint::new("u", 1));
+    }
+
+    #[test]
+    fn the_old_go_and_then_the_least_recently_used() {
+        let now = SystemTime::now();
+        let entry = |name: &str, days: u64, bytes| Entry {
+            path: name.into(),
+            used: now - Duration::from_secs(days * 86_400),
+            bytes,
+        };
+        let entries = vec![entry("b", 2, 10), entry("a", 1, 10), entry("c", 9, 10)];
+        let gone = |days: u64, bytes, free| {
+            let age = Duration::from_secs(days * 86_400);
+            let gone = prune(entries.clone(), Limit { age, bytes }, free, now);
+            let names = gone.iter().map(|e| e.path.display().to_string());
+            names.collect::<Vec<_>>().concat()
+        };
+        assert_eq!(gone(14, 30, 0), "", "all within the limits");
+        assert_eq!(gone(5, 30, 0), "c", "too old");
+        assert_eq!(gone(14, 29, 0), "c");
+        assert_eq!(gone(14, 19, 0), "cb");
+        assert_eq!(gone(14, 0, 0), "cba");
+        assert_eq!(gone(14, 30, 11), "cb", "room asked for");
+        assert_eq!(gone(14, 30, 99), "cba", "as much as there is");
+        assert_eq!(gone(5, 10, 0), "cb", "what went for its age counts");
+        // A time ahead of the clock is not old.
+        let ahead = Entry {
+            path: "d".into(),
+            used: now + Duration::from_secs(86_400),
+            bytes: 1,
+        };
+        let limit = Limit {
+            age: Duration::ZERO,
+            bytes: 1,
+        };
+        assert_eq!(prune(vec![ahead], limit, 0, now), []);
+    }
+
+    #[test]
+    fn only_a_fingerprint_names_an_entry() {
+        assert!(is_entry(&Fingerprint::new("t", 1).hex()));
+        for not in [
+            "",
+            "..",
+            "0123456789abcde",
+            "0123456789abcdefa",
+            "0123456789ABCDEF",
+        ] {
+            assert!(!is_entry(not), "{not}");
+        }
     }
 
     /// Every `TT_*` knob changes the fingerprint, sorted and whatever their order; the runner's

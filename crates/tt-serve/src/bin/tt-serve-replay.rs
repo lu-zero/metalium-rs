@@ -2,14 +2,11 @@
 //! (`tt_serve::score`): how well a model does as an agent, before a change and after.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use serde_json::Value;
 use tt_serve::record::Exchange;
-use tt_serve::score::{again, score, Turn};
+use tt_serve::score::{again, ask, score, Turn};
 
 const USAGE: &str = "\
 tt-serve-replay: score recorded agent sessions, and ask them again of a running server
@@ -24,27 +21,6 @@ OPTIONS:
   --greedy             ask for the most likely tokens, so that two runs can be compared
   --key-file <file>    the server's API key
 ";
-
-/// The server's status and body for `request`.
-fn ask(at: &str, path: &str, request: &Value, key: Option<&str>) -> Result<(u16, String), String> {
-    let body = request.to_string();
-    let key = key.map_or(String::new(), |k| format!("authorization: Bearer {k}\r\n"));
-    let mut s = TcpStream::connect(at).map_err(|e| format!("{at}: {e}"))?;
-    let head = format!(
-        "POST {path} HTTP/1.0\r\nhost: {at}\r\ncontent-type: application/json\r\n{key}\
-         content-length: {}\r\n\r\n",
-        body.len()
-    );
-    let mut reply = Vec::new();
-    s.write_all(head.as_bytes())
-        .and_then(|()| s.write_all(body.as_bytes()))
-        .and_then(|()| s.read_to_end(&mut reply))
-        .map_err(|e| format!("{at}: {e}"))?;
-    let reply = String::from_utf8_lossy(&reply);
-    let (head, body) = reply.split_once("\r\n\r\n").ok_or("no HTTP reply")?;
-    let status = head.split(' ').nth(1).and_then(|s| s.parse().ok());
-    Ok((status.ok_or("no HTTP status")?, body.to_owned()))
-}
 
 /// Replies told up.
 #[derive(Default)]
@@ -113,7 +89,8 @@ fn run() -> Result<(), String> {
         let Some(at) = &at else { continue };
         let request = again(&e.request, model.as_deref(), greedy);
         let t0 = Instant::now();
-        let (status, body) = ask(at, &e.path, &request, key.as_deref())?;
+        let asked = ask(at, &e.path, &request, key.as_deref());
+        let (status, body) = asked.map_err(|e| format!("{at}: {e}"))?;
         let secs = t0.elapsed().as_secs_f64();
         let is = Turn::read(&e.path, &body).filter(|_| status == 200);
         let mut faults = score(&e.request, is.as_ref());

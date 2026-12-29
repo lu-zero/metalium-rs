@@ -148,6 +148,16 @@ impl<B: Backend> Rope<B> {
         }
     }
 
+    /// The rows of [`Self::at`] as those of `n` sequences end to end: `[n, 1, t / n, head_dim]`.
+    pub fn of_sequences(&self, n: usize) -> Self {
+        let [_, _, t, d] = self.cos.dims();
+        let each = |x: &Tensor<B, 4>| x.clone().reshape([n, 1, t / n, d]);
+        Rope {
+            cos: each(&self.cos),
+            sin: each(&self.sin),
+        }
+    }
+
     /// The tables, `cos` and `sin` (`sin`'s first half negated).
     pub fn tables(&self) -> (Tensor<B, 4>, Tensor<B, 4>) {
         (self.cos.clone(), self.sin.clone())

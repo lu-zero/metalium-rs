@@ -1,199 +1,174 @@
 # Plan: Blackhole-native post-training quantization (PTQ)
 
-**Goal.** Build an offline PTQ pipeline targeting **Blackhole's native hardware formats only** (`BFP8`, `BFP4`, `BFP2`,
-`BF16` — zero runtime dequantization overhead and zero firmware changes) so BFP4 keeps accuracy within
-[ADR 0008](../adr/0008-the-performance-contract-is-held-to-the-base-model-not-to-bits.md) thresholds while halving
-weight bandwidth and doubling Matrix Unit throughput (`LoFi` 1 phase vs `HiFi2` 2 phases).
+**Goal.** Hold weights in BFP4, and in BFP2 where a matrix allows it, within
+[ADR 0008](../adr/0008-the-performance-contract-is-held-to-the-base-model-not-to-bits.md)'s thresholds, with nothing added
+at inference. BFP4 nearly halves BFP8's traffic (576 B a tile slot against 1,088 B; BFP2 320 B), and both multiply in one
+fidelity phase against BFP8's two.
 
-**Scope decisions.**
-- **Native Blackhole formats only.** We do **not** probe unmeasured `FP8 (e5m2)`, `INT8`, or `BFP*a` ISA codes, and we
-  do **not** build software SFPU INT4 dequantization (the SFPU is ~1/64th of `MVMUL`'s rate;
-  [dataflow-compiler.md](../learnings/dataflow-compiler.md) T2).
-- **Target models:** Validate fast on SmolLM2-1.7B, then run on **Muse Glimmer 1.5 (30B)** and **Qwen4-35B-A3B**.
-  Inkling 2 Mini stays **on hold** (its 99.22% -> 92.19% RTN BFP4 drop will automatically benefit when un-held).
+**Scope.** Only formats the unpacker reads natively: BF16, BFP8, BFP4, BFP2. No unmeasured `FP8`, `INT8` or `BFP*a` codes
+and no dequantization in the SFPU ([dataflow-compiler.md](../learnings/dataflow-compiler.md) T2).
 
-## Why RTN BFP4 fails on Blackhole
+The tool, how it rounds and how to run it: [crates/tt-quant](../../crates/tt-quant/README.md). This document holds what is
+left to do, for whoever takes it up next.
 
-From [format.rs](../../crates/tt-isa/src/format.rs), [tile.rs](../../crates/tt-isa/src/tile.rs), and
-[bfp.rs](../../crates/tt-layout/src/bfp.rs):
+## What the hardware decided against
 
-| Format | Tile slot | Magnitude bits | Shared exponent | Phases with BF16 `A` (`full_precision_phases`) |
-|---|--:|--:|---|--:|
-| BF16 | 2,112 B | 7 (IEEE mantissa) | per datum | 4 (HiFi4) |
-| BFP8 | 1,152 B | 7 + sign | 1 byte per 16 face-row datums | 2 (HiFi2) |
-| BFP4 | 640 B | 3 + sign (`0..7`) | 1 byte per 16 face-row datums | **1 (LoFi)** |
-| BFP2 | 384 B | 1 + sign (`0..1`) | 1 byte per 16 face-row datums | **1 (LoFi)** |
+- **SmoothQuant / AWQ scales on a matrix's inputs.** An exponent is shared by 16 *outputs* of one input channel, so an
+  input scale multiplies a group and its error alike. The scales and reorderings that help act on outputs (`--equalize`).
+- **A Hessian-weighted exponent choice.** For the same reason the weight inside a group is one number: plain least squares.
+- **A container of its own (`.ttq`) for accuracy.** BF16 holds every block-float value, so a quantized model is an
+  ordinary safetensors checkpoint and a manifest. Packed tiles on disk are a question of startup time only: see below.
 
-Every 16 consecutive datums along a tile's 16x16 face row share one 8-bit exponent. Round-to-nearest (RTN) BFP4 fails
-(SmolLM2-1.7B MLP BFP4: top-1 **86.6%**, PCC **0.93**; Inkling experts: **99.22% -> 92.19%**) because **one outlier
-weight in a 16-datum group inflates the shared exponent and crushes the other 15 weights to zero**. Moving outliers
-offline (scale absorption into norms) and optimizing the shared exponent + error feedback (BFP-block GPTQ) directly on
-Blackhole's exact packing grid solves this at **zero runtime cost**.
+## Where it stands
 
-```mermaid
-flowchart LR
-    BASE["Base Checkpoint<br/>(BF16 / FP8)"] --> CAL["1. Streaming Calibration<br/>128-512 tokens (prose + chat/code)<br/>H = 2 X^T X + lambda I, act maxes"]
-    CAL --> SMOOTH["2. SmoothQuant / AWQ Absorption<br/>Fold s into RMSNorm & linear pairs<br/>(0 extra runtime ops)"]
-    SMOOTH --> GPTQ["3. BFP-Block GPTQ<br/>16-datum exponent clipping +<br/>H^-1 error feedback on bfp::pack_tile"]
-    GPTQ --> SOLVE["4. Mixed-Precision Solver<br/>Per-matrix KL/MSE sensitivity<br/>assigns BF16 / BFP8 / BFP4"]
-    SOLVE --> TTQ["5. Pre-Packed .ttq Artifact<br/>By-column tiled bytes + manifest<br/>(fast DMA load)"]
-```
+| Model | State |
+|---|---|
+| SmolLM2-1.7B, the test vehicle | Settled: 24 of 96 matrices in BFP4 pass and take about 5% off a decode step; BFP2 never passes ([log](../learnings/performance-log.md#smollm2-17b-which-matrices-can-take-bfp4-or-bfp2-2026-12-26-host-and-card-0)) |
+| Muse Glimmer 1.5 | Done, BFP8 stays the default. 26.2 GB of 28.3 is the smallest mix within the floors. One of 18.0 GB misses them, takes 18% off a decode step, answers tool calls and Python as well as BFP8 and Rust probably worse; it is served only on request ([log](../learnings/performance-log.md#muse-glimmer-15-in-fewer-bits-its-mixes-and-what-one-gains-2026-12-27-cards-0-and-1)) |
+| Qwen4-35B-A3B | Not begun. The next model |
+| Inkling 2 Mini | On hold with the model |
 
-## Implementation steps
+`tt-quant` has the calibration text, the rounding, the search for a mix within a goal and the export
+([README](../../crates/tt-quant/README.md)); `tt-serve --quantized <dir>` serves a mix of Glimmer's; `tt-serve-answers` compares
+two servers on tasks with known answers. BFP8 is the default everywhere.
 
-### Step 1: Unified `QuantManifest` and `WeightSource`
+## Open work
 
-Modified: [quant.rs](../../crates/tt-models/src/quant.rs) and model loaders (`llama.rs`, `qwen35.rs`,
-`qwen4/model.rs`, `glimmer/checkpoint.rs`).
+In the order to take it up. Each item stands alone.
 
-1. **Define `QuantManifest` (serialized as `quant_manifest.json`):**
-   - Header: `format_version`, `base_model`, `base_revision`, `calibration_digest`, `packing_spec` (referencing
-     `tt_layout::bfp` exact rules), total GDDR estimate.
-   - `tensors`: map of parameter name -> `{ format: F32 | Bf16 | Bf16Stored | Bfp8 | Bfp4 | Bfp2, sha256, layout:
-     ByColumn | Interleaved, shape, absorbed_scale: Option<String> }`.
-   - `absorbed_norms`: optional overrides for `RMSNorm` scales (and any folded adjacent linear scales).
-2. **Introduce a `WeightSource` trait** replacing ad-hoc per-model `storage_plan` / `card_storage` / raw safetensor
-   loading branches:
-   - Implementations: `SafetensorsSource` (today's path, including `fp8.rs` decode) and `TtqSource` (Step 6).
-   - Keep `quant::Emulated` as the CPU oracle for any `QuantManifest`: `bfp_round_trip` must stay bit-for-bit equal to
-     `tt_layout::bfp::pack_tile` and the card's packer (`step92_bfp_formats`, `step94_bfp_storage`).
-3. **Gate:** Existing `quant.rs` unit tests + new manifest round-trip test verifying every target model produces an
-   identical `QuantManifest` for today's default `Numerics::Performance` rules.
+### 1. Qwen4: a BF16 operand for its dense products
 
-### Step 2: New `crates/tt-quant` crate and streaming calibration
+Not quantization, but the same traffic: every group of output columns reads the same F32 rows of `A` again, about 13 GB a chunk
+of 256 rows. SmolLM2 and Glimmer read a BF16 `A` under the performance contract, Qwen4 does not.
 
-New crate: `crates/tt-quant` (classified as **`DEV_ONLY`** in [ship.rs](../../xtask/src/ship.rs); run
-`cargo xtask check-no-sim-in-ship`). Expose CLI subcommands via `tt-quant` binary (and optional `cargo xtask quantize`
-wrapper).
+- [ ] Port commit `f5035222` (branch `perf/qwen4-bf16-operand`, on the development host only: not pushed). It rounds `A` once where it is
+  made, for the DeltaNet's projections, the gated attention's and the hyper-connection's, and leaves the experts alone. It
+  is older than the pipeline and rounds, and conflicts with main in `qwen35/{attention,delta_net,layer}.rs`,
+  `qwen4/hyper.rs`, `qwen4/model.rs` and `qwen4/model/{loader,eager,fixed}.rs`:
+  write it again from the diff rather than merge it.
+- [ ] Screen it with `qwen4_traced_generation` and `TT_QWEN4_LAYERS=4` on one card, then the whole model's agreement
+  (`silicon_tp_qwen4::the_whole_model_as_two_stages_agrees_with_transformers`) and speed (`qwen4_pipeline_generation_on_cards`), both
+  arms on one build. It changes the arithmetic, so the agreement decides first.
 
-1. **Calibration dataset loader (`calibrate.rs`).**
-   - Accept a JSONL / text file of 128-512 representative token sequences mixing general prose (e.g. WikiText-2) with
-     coding and tool-calling chats (avoiding any prompt in `prompt_sets/*` used for agreement scoring, so calibration
-     never leaks into evaluation).
-2. **Layer-by-layer streaming capture.**
-   - Stream one transformer layer at a time on host CPU (or on card F32/BF16 when available) so 30B-35B checkpoints fit
-     comfortably in host RAM without holding full F32 weights.
-   - For each linear projection input $X \in \mathbb{R}^{M \times K}$:
-     - Accumulate the damped input Hessian $H = 2 X^T X + \lambda I$ (use block/diagonal storage for very wide $K$ when
-       full $K \times K$ exceeds budget, storing exact $K \times K$ for dense layers up to $K = 8192$ — 256 MB in F32).
-     - Track per-channel activation maxima $a_j = \max_m |X_{m,j}|$ and RMS.
-   - **MoE layers (Qwen4's 256 experts):** Track per-expert token hit counts and accumulate $H_e$ only from tokens
-     actually routed to expert $e$; fall back to weight-only/isotropic damping for experts with fewer than a minimum
-     token threshold (e.g. < 16 tokens).
-3. **Cache statistics** under `$TT_CACHE_DIR/quant-stats/<model>-<calib_sha>/` so smoothing, GPTQ, and solver sweeps
-   do not re-run calibration.
+### 2. Qwen4: its matrices in fewer bits
 
-### Step 3: Zero-runtime-cost SmoothQuant / AWQ outlier absorption
+About 37 GB in BFP8 over two cards, most of it experts: 40 layers of 256, eight read a token. The checkpoint is FP8, which
+`qwen4/experts.rs` makes F32 exactly.
 
-File: `crates/tt-quant/src/smooth.rs`.
+**What the cards allow today.** The experts of a layer are one matrix a projection (`DenseExperts`: `gate`, `up`, `down`), and a
+matrix has one format. So a mix can choose by layer and projection with no kernel work; formats that differ between the experts
+of a layer need several banks a layer and a routed product over them. Start without that.
 
-1. **Per-channel migration scales.** For each `(RMSNorm, linear_group)` boundary (e.g., `input_layernorm -> qkv`,
-   `post_attention_layernorm -> gate|up`), compute:
-   $$s_j = \frac{\max(|X_j|)^\alpha}{\max(|W_j|)^{1-\alpha}}$$
-   (clamped safely away from zero/inf to preserve finite F32 values).
-2. **Block MSE grid search.** For each layer, search $\alpha \in \{0.25, 0.35, 0.5, 0.65, 0.75\}$ (and optionally AWQ
-   salient-channel weighting) to minimize calibrated block output MSE under BFP4 emulation (`bfp_round_trip`).
-3. **Absorb scales with zero runtime ops:**
-   - Replace `RMSNorm` scale $\gamma \leftarrow \gamma / s$ and linear weight $W \leftarrow \operatorname{diag}(s) W$.
-   - Where architecture allows (gated MLP linear outputs), absorb reciprocal scales between `up_proj` and `down_proj`
-     ($W_{\text{up}} \leftarrow W_{\text{up}} \operatorname{diag}(s)^{-1}$, $W_{\text{down}} \leftarrow
-     \operatorname{diag}(s) W_{\text{down}}$), and between `v_proj` and `o_proj` where un-normed/linear.
-   - For fused projections (`q|k|v`, `gate|up`), use a single shared $s_j$ over the common input dimension $K$.
-4. **Equivalence gate:** Before quantizing, verify that the F32 forward pass with absorbed scales matches the base
-   checkpoint within F32 rounding noise (`logit PCC > 0.999999`), proving zero architectural drift and **0 extra ops**.
+- [ ] **The ceiling first.** Put every expert in BFP4 with the packer's own rounding (`experts_format` in `qwen4/model.rs`) and time a decode round
+  and a chunk. A round is held up by requests as well as bytes
+  ([log](../learnings/performance-log.md#where-a-qwen4-round-goes-3015-ops-held-by-requests-and-one-unit-2026-12-27-cards-0-and-1)). If the
+  gain is small, stop here: the rest is days of work.
+- [ ] **`Stages` for Qwen4** (`crates/tt-quant/src/stages.rs`; `src/glimmer.rs` is the model to follow for one that no host holds): its
+  layers one at a time, and the activation each matrix reads. A DeltaNet layer, an attention layer and the hyper-connections
+  each have their own sites.
+- [ ] **A second moment an expert**, from the tokens routed to it. Eight of 256 experts take a token, so the 98k tokens of the other
+  sets give an expert about 3,000 on average, for matrices of 2,048 inputs, and the rare ones far fewer. Plan on 500k tokens or
+  more, and under some count of tokens round to the nearest value (`Values` from `grid`) instead of by GPTQ.
+  `calibration_set.py` draws the text.
+- [ ] **Leave alone what chooses:** the router, the shared expert's gate and the attention's indexer stay as `storage_plan` has them. A
+  rounding there changes which experts or keys are read.
+- [ ] **The disk.** BFP4 and BFP2 banks as BF16 are about 70 GB a format. Keep BFP4 alone at first, or write packed tiles (about
+  0.8 B a weight for both).
+- [ ] **Solve, export, load.** One trace can measure every mix, as Glimmer's does (`burn_tt::overwrite`: BFP8 holds every BFP4 and BFP2 value).
+  Then a loader that reads the exported matrices over the checkpoint's (`Checkpoint::open_quantized` is Glimmer's), and Qwen4 in
+  `EngineConfig::quantized`.
+- [ ] **Judge it** by the floors below, `tt-serve-answers` against BFP8, and the speed of both on one build.
 
-### Step 4: Hardware-exact BFP-block GPTQ
+### 3. Muse Glimmer: what is left
 
-File: `crates/tt-quant/src/bfp_gptq.rs`.
+Nothing here blocks the rest.
 
-1. **Operate directly on Blackhole's tile geometry.** Respect [bfp.rs](../../crates/tt-layout/src/bfp.rs) packing:
-   each `[K, N]` matrix is tiled into 32x32 tiles of four 16x16 faces, and each **16-datum face row** shares one 8-bit
-   exponent (`shared = max_exponent_in_group`).
-2. **Joint shared-exponent clipping.** For each 16-datum group $b$:
-   - Compute the natural exponent $e_{\max} = \max_{i \in b} \operatorname{exp}(\operatorname{bf16}(w_i))$ and a
-     clipped candidate $e_{\max} - 1$ (which clamps the largest outlier to BFP4's max magnitude `7` while doubling
-     resolution for the other 15 datums).
-   - Pick the candidate minimizing the Hessian-weighted reconstruction error $(w_b - \hat{w}_b)^T H_{bb} (w_b -
-     \hat{w}_b)$ (falling back to MSE when $H$ is isotropic).
-   - Ensure the chosen exponent and quantized magnitudes encode **exact** valid Blackhole BFP4/BFP8 bit patterns
-     (`tt_layout::bfp` decodes them identically).
-3. **Cholesky $H^{-1}$ error feedback.**
-   - Damp $H$: $\lambda = 0.01 \cdot \operatorname{mean}(\operatorname{diag}(H))$, compute Cholesky factor of $H^{-1}$.
-   - Quantize in blocks of 32-128 columns (matching tile columns when packing along `K` or tile rows when packing
-     along `N`), propagating quantization error $(W_{:,j} - \hat{W}_{:,j}) / (H^{-1})_{jj}$ into remaining unquantized
-     entries inside the block and then updating trailing columns via BLAS/matrix multiply.
-4. **Optional Step 4b — Block-16 Walsh-Hadamard rotation (fallback only).**
-   - Build this **only** if Steps 3 + 4 leave a target model below its ADR 0008 floor on BFP4 MLPs/experts.
-   - A 16-point Walsh-Hadamard transform aligns **exactly** with BFP's 16-datum shared-exponent block and flattens
-     outliers across all 16 entries. Fold offline where linear, or add one tiny 16-lane SFPU butterfly kernel before
-     `down_proj` / `o_proj` (gated on a >= 1% net end-to-end win and full accuracy pass).
-5. **Exact packing gate:** Every quantized matrix packs cleanly through `tt_layout::bfp::pack_tile` and decodes via
-   `quant::bfp_round_trip` with **zero bit delta** against the optimizer's internal quantized representation.
+- [ ] **A mix between the two,** if the owner wants the speed without the loss in Rust: 21 to 25 GB, chosen with `solve --min-pcc` and
+  judged by `tt-serve-answers ask --only rust` at two efforts before its speed is measured. How much of the 18% is left at that size
+  is not known.
+- [ ] **`--equalize` for Glimmer**, only if a smaller mix within the floors is worth days: the form for its layers is not written (an output
+  gate on attention, extra norms, and groups of 16 outputs that must not straddle the two cards' halves). On SmolLM2 it was not
+  worth its cost. It needs the second moments again (`moments --card 0`, about 80 s a layer).
+- [ ] If plain GPTQ is still the choice after Qwen4, delete `refine`'s options (`--equalize`, `--align`, `--tune`) and record that they lost. If
+  not, `tt-quant` needs a command that tries those that apply to a model and keeps the best on held-out text. `--tune` was never
+  compared: its gradients run on the host. Rank options over a whole model: over a few layers `--align` wrongly wins.
 
-### Step 5: Sensitivity-driven mixed-precision budget solver
+### 4. Packed tiles on disk, and whether to publish a checkpoint
 
-File: `crates/tt-quant/src/solver.rs`.
+**Ask the owner before building or publishing anything.** The question is whether a file of packed tiles (dense, without headers:
+1,088 / 576 / 320 B a tile for BFP8 / BFP4 / BFP2) would start a server sooner than the BF16 checkpoint, and be worth putting on
+Hugging Face.
 
-1. **Fixed safety pins:** Always keep routers, shared-expert gates, norm scales, position tables, embeddings, and small
-   decision tensors in F32/BF16 (matching [storage-formats.md](../guide/storage-formats.md)). Optionally pin layer 0
-   and the final layer/head at `>= BFP8`.
-2. **Per-matrix sensitivity scoring:** For every candidate matrix, compute the accuracy impact of stepping
-   `BFP8 -> BFP4` (and `BFP4 -> BFP2` only as an explicit opt-in):
-   - Fast screen: layer output MSE on the calibration batch.
-   - Final rank: $\Delta\text{KL}$ divergence of final-layer calibration logits against the base checkpoint.
-3. **Greedy budget allocation:** Given `--target-gb <GB>` (e.g., fitting on 1 card vs 2 cards) and/or `--min-pcc <pcc>`,
-   convert the lowest-sensitivity matrices per byte saved from BFP8 to BFP4 until the GDDR budget (accounting for KV
-   cache + trace headroom) is met. Emit the final `quant_manifest.json`.
-   - Report predicted GDDR per card, predicted decode byte reduction, and held-out calibration KL/PCC.
+- [ ] Measure first. A start from saved traces already takes 43 to 45 s with weights packed by the strip
+  ([log](../learnings/performance-log.md#two-servers-starts-from-saved-traces-weights-packed-by-the-strip-2026-12-26-cards-0-and-1)): find how
+  much of that is reading and packing weights, which is all that packed tiles could save.
+- [ ] Before any mix is published: its agreement, its answers (`tt-serve-answers`), and the base model's licence.
 
-### Step 6: Pre-packed `.ttq` checkpoint format and optional BFP8 KV cache
+### 5. BFP8 key/value cache
 
-Files: `crates/tt-quant/src/format.rs`, [storage-formats.md](../guide/storage-formats.md),
-`crates/tt-kernels/src/attention*.rs`.
+- [ ] An opt-in for long contexts, half BF16's memory. BFP8 lost on `attention_bounded` at 263,040 keys without a native
+  unpack path ([failed-approaches.md](../learnings/failed-approaches.md)): measure attention first, and keep it only if
+  accuracy and either speed or capacity win.
 
-1. **`.ttq` binary shard format:**
-   - Stores pre-tilized, **by-column** (`Layout::ByColumn`) tile slots matching the exact GDDR layout
-     (`tt_kernels::tensor::Layout::for_weight`), plus `quant_manifest.json`, absorbed norm scales, and per-shard
-     SHA-256 digests.
-   - `tt-models` streams `.ttq` shards directly into GDDR via DMA (`Dram::dram_write`), eliminating host F32
-     dequantization/repacking spikes and slashing startup weight-load time (Qwen4 128k load is 68 s today).
-   - Keep loading existing safetensors checkpoints via `SafetensorsSource` so nothing breaks.
-2. **Named BFP8 KV cache option (performance contract):**
-   - Add `kv_bfp8: bool` to `WeightOptions` / attention builders so long-context serving (128k-256k) can halve KV GDDR
-     compared with today's BF16 KV cache.
-   - Gate with `step273_bf16_kv_cache`-style test plus ADR 0008 agreement check on Qwen4 and Muse Glimmer (re-run
-     attention microbench first, since [failed-approaches.md](../learnings/failed-approaches.md) noted BFP8 KV lost on
-     `attention_bounded` at 263,040 keys without a native BFP8 unpack kernel path — keep opt-in unless both accuracy and
-     speed/capacity win).
+## What is kept, and what it costs to make again
 
-## Targets and validation gates
+None of it is in the repository. On the development host it is under `target/quant/` of the worktree `metalium-rs-ptq`, 134 GB:
 
-| Model | Target configuration | Accuracy floor (ADR 0008) | Expected impact |
-|---|---|---|---|
-| **SmolLM2-1.7B** (fast dev vehicle) | BFP4 MLP (`gate_up`, `down`), BFP8 rest | top-1 >= 96% (up from 86.6% RTN), PCC >= 0.995 (up from 0.93) | Validates smoothing + BFP-GPTQ before 30B runs |
-| **Muse Glimmer 1.5** (30B, 2 cards) | Mixed BFP4 MLP (`gate_up`, `down`) + BFP8 attention | top-1 >= 98%, top-5 >= 99%, PCC >= 0.995 | ~35-40% less decode weight traffic (4-slot 8k decode 54.1 ms -> ~35-38 ms), ~10 GB freed across pair |
-| **Qwen4-35B-A3B** | Mixed BFP4 routed experts + BFP8 attention/DeltaNet | top-1/top-5 within 2 pts of emulated reference, PCC >= 0.98734 | Enables 1-card fit option OR frees ~16 GB across 2 cards (4+ 128k slots) |
+| What | Size | To make it again |
+|---|--:|---|
+| Glimmer's bank, BFP4 and BFP2 (`muse-glimmer-1.5/bank`), with the scores of every mix measured | 96 GB | its moments (52 layers, 80 s each on one card), then `quantize`, about 3 minutes a layer on the host |
+| Its 18.0 GB mix (`gm-mix-0.99`) | 38 GB | `export --min-pcc 0.99` from the bank, minutes |
+| Calibration and held-out texts (`*/calibration.jsonl`, `*/held-out.jsonl`) | 2 MB | `calibration_set.py` |
+| Tasks (`tasks/raw`) and both servers' answers (`answers-*.jsonl`) | 5 MB | [tt-serve's README](../../crates/tt-serve/README.md#whether-its-answers-are-right) says where the tasks come from |
 
-**Commands.**
-```bash
-# Host / simulator checks
-cargo xtask check-no-sim-in-ship
-cargo test -p tt-quant -p tt-layout -p tt-models
-cargo test -p tt-tests --test step92_bfp_formats --test step94_bfp_storage
+SmolLM2's bank and mixes and Glimmer's moments are deleted. The bank can go once no other mix of Glimmer's is wanted.
 
-# Silicon agreement & A/B/B/A speed (pinned TT_BLOCK_CHOICES)
-cargo xtask silicon --release --device 0 --filter step269_performance_contract
-/mnt/nvme/tt-lock.sh all cargo xtask silicon --release --device 0 --filter step398_glimmer::four_sequences
-/mnt/nvme/tt-lock.sh all cargo xtask silicon --release --device 0 --filter silicon_tp_qwen4
-```
+## What to know before starting
 
-## Done when
+- **Rank mixes on held-out text and hold them to the gate's own prompts.** The two disagree in both directions: SmolLM2's prompts
+  were the easier set, Glimmer's the harder.
+- **Compare arms on one build,** with the same saved setup: a build that differs in anything times other block choices.
+- **A two-card test ended by its time limit breaks the next job on the cards.** Raise its limit in `xtask/src/silicon/long.rs` first.
+- **A narrower weight can fall off a fast path** that was only written for BFP8, as the weight stream was. Compare the chunk as well as the
+  decode step, and look for a product whose route changed.
+- **ttsim has no BFP2 product** ([ttsim-divergence.md](../learnings/ttsim-divergence.md) row 121): those run on a card only.
 
-- [ ] `crates/tt-quant` is in `DEV_ONLY`, builds cleanly, and emits bit-exact `tt_layout::bfp` tiles verified against
-  `quant::Emulated` and silicon unpackers.
-- [ ] SmolLM2-1.7B BFP4 MLP beats RTN substantially and hits top-1 >= 96% / PCC >= 0.995 on silicon.
-- [ ] At least one `.ttq` mixed-precision profile each for Muse Glimmer 1.5 and Qwen4-35B-A3B passes its silicon ADR 0008
-  agreement floors and beats BFP8 on decode latency or GDDR headroom.
-- [ ] `.ttq` DMA loading cuts weight-load time and removes peak F32 host RAM spikes on Qwen4 and Glimmer.
-- [ ] [storage-formats.md](../guide/storage-formats.md), [performance-scoreboard.md](../learnings/performance-scoreboard.md),
-  and [performance-log.md](../learnings/performance-log.md) are updated with the measured results.
+## Not scheduled
+
+### A low-rank correction beside a BFP2 matrix
+
+**When to take it up:** a model has to fit in less memory than its best BFP4 mix takes, and BFP2 alone fails on the
+matrices that are left.
+
+**The idea.** Store `W` as `Q + A B`: `Q` in BFP2, `A` `[K, r]` and `B` `[r, N]` in BF16. The correction restores the few
+directions in which BFP2's error moves the product most.
+
+| 2,048 x 8,192 matrix, tile slots | MB | Against BFP4 |
+|---|--:|--:|
+| BFP4 | 10.49 | |
+| BFP2 | 6.29 | -40% |
+| BFP2 and rank 32 in BF16 | 6.97 | -34% |
+| BFP2 and rank 64 | 7.64 | -27% |
+| BFP2 and rank 128 | 9.00 | -14% |
+
+**Finding `A` and `B`.** Offline, in closed form with what `tt-quant` has: with the inputs' second moment `L L^T` and the
+rounding error `E = W - Q`, the best rank-`r` correction for the calibration inputs is the truncated singular value
+decomposition of `L^T E = U S V^T`, `A = L^-T U_r S_r` and `B = V_r^T`. Rounding `W - A B` again and repeating should help.
+
+**What it costs.** Two more products and an addition for each corrected matrix. BFP2 and BFP4 both multiply in one
+fidelity phase, so BFP2 saves traffic, not arithmetic: the correction can pay where a product waits for GDDR (decode) and
+can only lose where it waits for the matrix unit (prefill). Screen the added ops on a card before building the fit
+(`x A` is narrow, and a small product costs about as much to issue as a large one).
+
+### Training with quantization on
+
+Probably the strongest option for BFP2, whose values are only -1, 0 and 1 times a power of two, and the most expensive. It
+waits for language-model training on the cards ([roadmap.md](roadmap.md)).
+
+## Accuracy floors
+
+| Model | Floor |
+|---|---|
+| SmolLM2-1.7B | top-1 and top-5 >= 98%, mean PCC >= 0.994998 (`step269_performance_contract`) |
+| Muse Glimmer 1.5 | top-1 and top-5 >= 98%, mean PCC >= 0.995 (`step398_glimmer`) |
+| Qwen4-35B-A3B | top-1 and top-5 within 2 points of the emulated reference, PCC >= 0.98734 |

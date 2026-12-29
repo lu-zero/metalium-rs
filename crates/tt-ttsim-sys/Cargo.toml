@@ -8,3 +8,6 @@ description = "Raw FFI bindings to Tenstorrent's libttsim.so. Development/test o
 
 [dependencies]
 libloading.workspace = true
+
+[lints]
+workspace = true

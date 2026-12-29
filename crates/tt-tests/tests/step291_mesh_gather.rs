@@ -412,6 +412,57 @@ fn a_traced_chain_into_preallocated_buffers_replays() {
     });
 }
 
+/// Exchanges of many transfers, past every slot of the links' windows (`queue::WINDOW`) several
+/// times over, one behind the other in a trace: each tensor arrives bit for bit, and the exchange
+/// after it sends what arrived.
+#[test]
+fn exchanges_past_a_links_window_arrive_bit_for_bit() {
+    use tt_kernels::tensor::Elem;
+    with_mesh(|mesh| {
+        // 640 KiB a card: eleven transfers of a 64-KiB slot.
+        let (rows, cols) = (160usize, 1024usize);
+        let x = [fractions(60, rows * cols), fractions(61, rows * cols)];
+        let mut bufs = Vec::new();
+        for (c, x) in x.iter().enumerate() {
+            let s = mesh.card(c);
+            let p = s.upload(x, rows, cols).unwrap();
+            let q = s.empty(rows, cols, Elem::F32).unwrap();
+            bufs.push([p, q]);
+        }
+        mesh.sync().unwrap();
+        mesh.begin_trace().unwrap();
+        for i in 0..3 {
+            let (from, to) = (i % 2, 1 - i % 2);
+            mesh.exchange_into(
+                [&bufs[0][from], &bufs[1][from]],
+                [&bufs[0][to], &bufs[1][to]],
+            )
+            .unwrap();
+        }
+        let trace = mesh.end_trace().unwrap();
+        // Each run leaves buffer 0 the card's own tensor again and buffer 1 the other card's.
+        mesh.replay(&trace).unwrap();
+        mesh.sync().unwrap();
+        for c in 0..2 {
+            for (i, t) in bufs[c].iter().enumerate() {
+                let got = mesh.card(c).download(t).unwrap();
+                let from = if i == 0 { c } else { 1 - c };
+                assert_eq!(bits(&got), bits(&x[from]), "card {c}, buffer {i}");
+            }
+        }
+        mesh.release(trace).unwrap();
+    });
+}
+
+/// The simulator's twin of `silicon_tp_gather::exchanges_are_read_as_they_land`: its NoC answers at
+/// once, so it holds the order of a window's transfers but not what they wait for.
+#[test]
+fn exchanges_are_read_as_they_land() {
+    with_mesh(|mesh| {
+        tt_tests::tp::exchanges_are_read_as_they_land(mesh, &[(1, 32), (32, 256), (128, 512)], 2);
+    });
+}
+
 /// `Mesh::exchange_many`: several tensors of different shapes each way in one
 /// exchange (one op a card on the summed counts), eager and in a trace replayed
 /// with new values; each arrives bit for bit in order. A count mismatch is

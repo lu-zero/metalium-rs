@@ -9,8 +9,9 @@
 //! A model without any goes on from any chunk's end.
 //!
 //! Room is made from the chunk unused longest that no other is under, and the mark unused longest; a
-//! chunk that no mark can be reached through is of no use and goes with it. So a long sequence is given
-//! up from its end, and what several sequences share goes last.
+//! chunk that no mark can be reached through is of no use and goes with it, but for those of a sequence
+//! still being read ([`PrefixStore::begin`]). So a long sequence is given up from its end, and what several
+//! sequences share goes last.
 
 /// A chunk kept: `tokens` after those of the chunks above it.
 struct Node {
@@ -140,7 +141,6 @@ impl PrefixStore {
     /// the store; a store with marks holds nothing past the last of `at`. The caller copies at once,
     /// or calls [`Self::clear`]: what this gives up is overwritten.
     pub fn save(&mut self, tokens: &[i32], at: &[usize]) -> Save {
-        let mut save = Save::default();
         let last = match self.marks {
             0 => tokens.len(),
             _ => at.iter().copied().max().unwrap_or(0),
@@ -151,12 +151,53 @@ impl PrefixStore {
             tokens.len(),
             self.chunk
         );
-        let chunks = last / self.chunk;
-        let mut path = self.path(&tokens[..last]);
+        let Some((path, mut save)) = self.hold(&tokens[..last]) else {
+            return Save::default();
+        };
+        if self.marks > 0 {
+            // The last first: with one mark it is the one kept.
+            let mut at = at.to_vec();
+            at.sort_unstable_by(|a, b| b.cmp(a));
+            at.dedup();
+            let mut held: Vec<usize> = Vec::new();
+            for position in at.into_iter().filter(|&p| p > 0) {
+                let i = path[position / self.chunk - 1];
+                if self.node(i).mark.is_none() {
+                    let Some(m) = self.mark(&path, &held) else {
+                        break;
+                    };
+                    self.node_mut(i).mark = Some(m);
+                    save.marks.push((position, m));
+                }
+                let clock = self.clock;
+                self.node_mut(i).marked = clock;
+                held.push(i);
+            }
+            // Chunks given up with a mark of theirs may have been this sequence's own.
+            debug_assert!(path.iter().all(|&i| self.nodes[i].is_some()));
+        }
+        save
+    }
+
+    /// Hold `tokens`, the whole chunks read so far of a sequence that is not at its end: what is to be copied,
+    /// as [`Self::save`] says. In a store with marks nothing can go on from them before that is called with
+    /// more of the sequence, which then copies only the rest.
+    pub fn begin(&mut self, tokens: &[i32]) -> Save {
+        assert!(tokens.len() % self.chunk == 0, "whole chunks");
+        self.hold(tokens)
+            .map_or_else(Save::default, |(_, save)| save)
+    }
+
+    /// The chunks of `tokens`, now the most recently used, and what to copy of those there were not, no
+    /// marks: `None` where there is not room for all.
+    fn hold(&mut self, tokens: &[i32]) -> Option<(Vec<usize>, Save)> {
+        let mut save = Save::default();
+        let chunks = tokens.len() / self.chunk;
+        let mut path = self.path(tokens);
         self.touch(&path);
         let room = self.free_pages.len() + self.nodes.iter().flatten().count() - path.len();
         if chunks - path.len() > room {
-            return save;
+            return None;
         }
         for c in path.len()..chunks {
             let page = self.page(&path).expect("counted above");
@@ -184,29 +225,7 @@ impl PrefixStore {
             path.push(i);
             save.pages.push((c, page));
         }
-        if self.marks > 0 {
-            // The last first: with one mark it is the one kept.
-            let mut at = at.to_vec();
-            at.sort_unstable_by(|a, b| b.cmp(a));
-            at.dedup();
-            let mut held: Vec<usize> = Vec::new();
-            for position in at.into_iter().filter(|&p| p > 0) {
-                let i = path[position / self.chunk - 1];
-                if self.node(i).mark.is_none() {
-                    let Some(m) = self.mark(&path, &held) else {
-                        break;
-                    };
-                    self.node_mut(i).mark = Some(m);
-                    save.marks.push((position, m));
-                }
-                let clock = self.clock;
-                self.node_mut(i).marked = clock;
-                held.push(i);
-            }
-            // Chunks given up with a mark of theirs may have been this sequence's own.
-            debug_assert!(path.iter().all(|&i| self.nodes[i].is_some()));
-        }
-        save
+        Some((path, save))
     }
 
     /// A free page, or that of the chunk unused longest with none under it, not of `path`.
@@ -371,6 +390,39 @@ mod tests {
         assert_eq!(s.furthest(&of(1), 3 * C), 2 * C);
         assert_eq!(s.furthest(&of(2), 3 * C), 3 * C);
         assert_eq!(s.furthest(&of(3), 3 * C), 3 * C);
+    }
+
+    #[test]
+    fn a_sequence_kept_as_it_is_read_is_copied_once() {
+        let mut s = PrefixStore::new(C, 6, 1);
+        let a = chat(1, 4);
+        let mut pages = Vec::new();
+        for read in 1..=3 {
+            let save = s.begin(&a[..read * C]);
+            assert_eq!((save.pages.len(), save.marks.len()), (1, 0), "{read}");
+            assert_eq!(save.pages[0].0, read - 1);
+            pages.extend(save.pages);
+            assert_eq!(s.furthest(&a, a.len()), 0, "no state to go on with yet");
+        }
+        assert_eq!(s.begin(&a[..3 * C]), Save::default(), "read again");
+        let save = s.save(&a, &[4 * C]);
+        assert_eq!((save.pages.len(), save.marks.len()), (1, 1), "the rest");
+        pages.extend(save.pages);
+        let found = s.find(&a, a.len()).unwrap();
+        assert_eq!(found.at, 4 * C);
+        assert_eq!(found.pages, pages.iter().map(|p| p.1).collect::<Vec<_>>());
+        check(&s);
+
+        // One given up half read makes way for the next, and what is whole and older goes first.
+        s.begin(&chat(2, 2));
+        let c = chat(3, 6);
+        for read in 1..=6 {
+            assert_eq!(s.begin(&c[..read * C]).pages.len(), 1, "{read}");
+        }
+        assert_eq!(s.save(&c, &[6 * C]).pages, []);
+        assert_eq!(s.furthest(&c, c.len()), 6 * C);
+        assert_eq!(s.furthest(&a, a.len()), 0);
+        check(&s);
     }
 
     #[test]
